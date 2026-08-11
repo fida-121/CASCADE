@@ -62,7 +62,7 @@ fi
 # ==============================================================================
 # 4. Container Execution
 # ==============================================================================
-if [ "$(docker ps -q -f name=$CONTAINER_NAME)" ]; then
+if docker ps --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
     echo "$CONTAINER_NAME is already running."
 else
     echo "Launching $CONTAINER_NAME..."
