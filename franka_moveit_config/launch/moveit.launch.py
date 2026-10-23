@@ -224,6 +224,7 @@ def generate_launch_description():
         'config',
         'panda_ros_controllers.yaml',
     )
+    
     ros2_control_node = Node(
         package='controller_manager',
         executable='ros2_control_node',
@@ -249,6 +250,7 @@ def generate_launch_description():
 
     # Warehouse mongodb server
     db_config = LaunchConfiguration('db')
+    
     mongodb_server_node = Node(
         package='warehouse_ros_mongo',
         executable='mongo_wrapper_ros.py',
@@ -268,8 +270,10 @@ def generate_launch_description():
         parameters=[
             {'source_list': ['franka/joint_states', 'panda_gripper/joint_states'], 'rate': 30}],
     )
+
     robot_arg = DeclareLaunchArgument(
         robot_ip_parameter_name,
+        #default_value='172.16.0.2',
         description='Hostname or IP address of the robot.')
 
     use_fake_hardware_arg = DeclareLaunchArgument(
@@ -277,11 +281,6 @@ def generate_launch_description():
         default_value='false',
         description='Use fake hardware')
 
-    # FIX: default_value changed from 'false' to 'true' — this was silently
-    # skipping the gripper launch entirely unless load_gripper:=true was
-    # passed explicitly, which caused pick_place_server's gripper action
-    # clients to hang forever on wait_for_server(). Pass load_gripper:=false
-    # explicitly if you actually want arm-only.
     load_gripper_arg = DeclareLaunchArgument(
             load_gripper_parameter_name,
             default_value='true',
@@ -293,6 +292,7 @@ def generate_launch_description():
         default_value='false',
         description="Fake sensor commands. Only valid when '{}' is true".format(
             use_fake_hardware_parameter_name))
+
     gripper_launch_file = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([PathJoinSubstitution(
             [FindPackageShare('franka_gripper'), 'launch', 'gripper.launch.py'])]),
