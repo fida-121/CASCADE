@@ -57,7 +57,7 @@ def generate_launch_description():
         'db', default_value='False', description='Database flag'
     )
 
-    # NEW: args for the panda_cartesian_control application nodes
+    # NEW: args for the cascade_manipulation application nodes
     use_sim_parameter_name = 'use_sim'
     joint_states_topic_parameter_name = 'joint_states_topic'
     app_startup_delay_parameter_name = 'app_startup_delay'
@@ -291,12 +291,12 @@ def generate_launch_description():
         condition=IfCondition(load_gripper)
     )
 
-    # NEW: the panda_cartesian_control application nodes -- cartesian_moveit_server,
+    # NEW: the cascade_manipulation application nodes -- cartesian_moveit_server,
     # pick_place_server, camera_node, ps_sequencer. Delayed via TimerAction so
     # move_group, the controllers, and the gripper action servers have time to
     # come up first (see app_startup_delay_arg above).
     cartesian_moveit_server = Node(
-        package='panda_cartesian_control',
+        package='cascade_manipulation',
         executable='cartesian_moveit_server',
         name='cartesian_moveit_server',
         output='screen',
@@ -304,7 +304,7 @@ def generate_launch_description():
     )
 
     pick_place_server = Node(
-        package='panda_cartesian_control',
+        package='cascade_manipulation',
         executable='pick_place_server',
         name='pick_place_server',
         output='screen',
@@ -316,7 +316,7 @@ def generate_launch_description():
     )
 
     ttt_camera_node = Node(
-        package='panda_cartesian_control',
+        package='cascade_manipulation',
         executable='ttt_camera_node',
         name='ttt_camera_node',
         output='screen',
