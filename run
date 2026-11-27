@@ -17,8 +17,8 @@ REPO_NAME=$(basename "$REPO_PATH")
 # ==============================================================================
 REPO_PATH=$(git rev-parse --show-toplevel)
 REPO_NAME=$(basename "$REPO_PATH")
-IMAGE_NAME="build-env"
-CONTAINER_NAME="panda-container"
+IMAGE_NAME="cascade"
+CONTAINER_NAME="cascade-container"
 
 # Detect Architecture
 ARCH=$(uname -m)
@@ -27,7 +27,7 @@ case "$ARCH" in
     aarch64) TAG_ARCH="arm64" ;;
     *)       TAG_ARCH="$ARCH" ;;
 esac
-IMAGE_TAG="${IMAGE_NAME}:${REPO_NAME}-${TAG_ARCH}"
+IMAGE_TAG="${IMAGE_NAME}:${TAG_ARCH}"
 
 # ==============================================================================
 # 2. Hardware Support Checks
@@ -47,7 +47,7 @@ xhost +local:docker > /dev/null
 # 3. Dynamic Argument Construction (Using All Your Flags)
 # ==============================================================================
 # Workspace Path inside container
-WS_SRC="/home/developer/panda_ws/src"
+WS_SRC="/home/developer/cascade_ws/src"
 
 # GPU Configuration
 WITH_GPU_CONFIG=()
@@ -64,6 +64,11 @@ fi
 # ==============================================================================
 if docker ps --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
     echo "$CONTAINER_NAME is already running."
+
+elif docker ps -a --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
+    echo "Restarting existing $CONTAINER_NAME..."
+    docker start "$CONTAINER_NAME"
+
 else
     echo "Launching $CONTAINER_NAME..."
     
@@ -82,7 +87,7 @@ else
         --volume "/tmp/.X11-unix:/tmp/.X11-unix:rw" \
         --volume "/dev:/dev" \
         --volume "$HOME:/host" \
-        --volume "${REPO_PATH}:/home/developer/panda_ws/src/" \
+        --volume "${REPO_PATH}:/home/developer/cascade_ws/src/" \
         --ulimit rtprio=99 \
         --ulimit rttime=-1 \
         --ulimit memlock=-1 \

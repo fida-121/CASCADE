@@ -8,3 +8,37 @@ franka_multi_mode_controller/mm_demo_scripts/*
 log/*
 build/*
 install/*
+
+# CASCADE Python development
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.env
+*.pyo
+
+# Temporary files
+*.log
+*.tmp
+*.swp
+
+# Machine learning models
+*.pt
+*.pth
+*.onnx
+*.ckpt
+checkpoints/
+runs/
+
+# Research datasets and recordings
+datasets/
+recordings/
+rosbags/
+*.db3
+*.mcap
+*.h5
+*.hdf5
+
+# Credentials
+*.pem
+*.key

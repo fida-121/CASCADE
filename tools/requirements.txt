@@ -1,0 +1,52 @@
+
+# CASCADE - Python 3.10 / Ubuntu 22.04 / ROS 2 Humble
+
+# Numerical computation
+numpy==1.26.4
+scipy==1.13.1
+
+# Computer vision
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.21
+pyrealsense2==2.55.1.6486
+
+# MediaPipe dependencies
+protobuf==4.25.8
+jax==0.4.38
+jaxlib==0.4.38
+ml-dtypes==0.4.1
+sounddevice==0.5.1
+sentencepiece==0.2.0
+
+# Pinocchio
+pin==2.7.0
+cmeel-boost==1.83.0
+eigenpy==3.5.1
+hpp-fcl==2.4.4
+
+# Dataset collection and processing
+pandas==2.2.3
+pyarrow==18.1.0
+h5py==3.12.1
+PyYAML==6.0.2
+
+# Machine learning and evaluation
+scikit-learn==1.5.2
+joblib==1.4.2
+tensorboard==2.18.0
+
+# Visualization
+matplotlib==3.9.4
+seaborn==0.13.2
+Pillow==11.1.0
+
+# Robotics utilities
+transforms3d==0.4.2
+pyserial==3.5
+
+# Development and testing
+pytest==8.3.4
+tqdm==4.67.1
+argcomplete==3.5.3
+psutil==6.1.1
+playsound==1.2.2
