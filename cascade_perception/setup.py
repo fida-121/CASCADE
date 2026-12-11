@@ -24,6 +24,12 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'camera_publisher = cascade_perception.camera_publisher:main',
+            'hand_tracking_node = cascade_perception.hand_tracking_node:main',
+            'hand_transform_node = cascade_perception.hand_transform_node:main',
+            'hand_visualization_node = cascade_perception.hand_visualization_node:main',
+            'cube_detector_node = cascade_perception.cube_detector_node:main',
+
         ],
     },
 )

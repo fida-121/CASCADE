@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "width": 1280,
+  "height": 720,
+  "frame_id": "cascade_camera_color_optical_frame",
+  "monitoring": [
+    136,
+    11,
+    1076,
+    692
+  ],
+  "manipulation": [
+    201,
+    253,
+    927,
+    601
+  ]
+}
