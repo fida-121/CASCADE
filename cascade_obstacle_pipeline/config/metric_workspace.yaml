@@ -1,0 +1,17 @@
+/depth_obstacle_node:
+  ros__parameters:
+    metric_workspace_bounds:
+    - -0.283
+    - -0.905
+    - -0.066
+    - 1.113
+    - 0.948
+    - 0.498
+    metric_manipulation_bounds:
+    - 0.185
+    - -0.766
+    - -0.062
+    - 0.939
+    - 0.656
+    - 0.297
+    metric_workspace_enabled: true

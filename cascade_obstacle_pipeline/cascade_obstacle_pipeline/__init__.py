@@ -1,0 +1,1 @@
+"""CASCADE obstacle pipeline."""

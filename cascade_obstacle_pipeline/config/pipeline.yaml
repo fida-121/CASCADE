@@ -1,0 +1,21 @@
+/depth_obstacle_node:
+  ros__parameters:
+    target_fps: 30.0
+    debug_fps: 5.0
+    debug_stride: 2
+    publish_debug_image: true
+    roi_stats_fps: 5.0
+    cloud_fps: 5.0
+    publish_clouds: true
+    target_frame: panda_link0
+    metric_workspace_enabled: true
+    spatial_noise_filter_enabled: true
+    spatial_noise_radius_m: 0.025
+    spatial_noise_min_neighbors: 5
+    temporal_noise_filter_enabled: true
+    temporal_noise_strong_neighbors: 15
+    temporal_noise_match_radius_m: 0.025
+    temporal_noise_max_gap_s: 0.35
+    cluster_noise_filter_enabled: true
+    cluster_noise_min_diagonal_m: 0.025
+    cluster_noise_voxel_m: 0.005

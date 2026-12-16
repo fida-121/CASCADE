@@ -5,6 +5,9 @@ from array import array
 import time
 import json
 import numpy as np
+from scipy.spatial import cKDTree
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 
 def build_rays(width, height, deproject):
@@ -122,6 +125,20 @@ class Geometry:
         self.period=1./rate; self.next=0.; self.last_result=None; self.valid=False; self.ms=[]; self.counts=None; self.reason='waiting for calibration and explicit reference'
         self.tf=Buffer(); self.listener=TransformListener(self.tf,node,spin_thread=False)
         base='/cascade/perception/obstacles/'
+        node.declare_parameter("metric_workspace_enabled", False)
+        node.declare_parameter("metric_workspace_bounds", [0.0] * 6)
+        node.declare_parameter("metric_manipulation_bounds", [0.0] * 6)
+        node.declare_parameter("spatial_noise_filter_enabled", False)
+        node.declare_parameter("spatial_noise_radius_m", 0.025)
+        node.declare_parameter("spatial_noise_min_neighbors", 5)
+        node.declare_parameter("temporal_noise_filter_enabled", False)
+        node.declare_parameter("temporal_noise_strong_neighbors", 15)
+        node.declare_parameter("temporal_noise_match_radius_m", 0.025)
+        node.declare_parameter("temporal_noise_max_gap_s", 0.35)
+        node.declare_parameter("cluster_noise_filter_enabled", False)
+        node.declare_parameter("cluster_noise_min_diagonal_m", 0.002)
+        node.declare_parameter("cluster_noise_voxel_m", 0.005)
+        self.noise_history = None
         self.fg=node.create_publisher(PointCloud2,base+'foreground_cloud',qos)
         self.unknown=node.create_publisher(PointCloud2,base+'unclassified_cloud',qos)
         self.status=node.create_publisher(String,base+'geometry_status',qos)
@@ -170,7 +187,16 @@ class Geometry:
 
     def watchdog(self):
         if self.valid and not self.is_fresh():
-            self.clear('stale geometry result')
+            reason = 'stale geometry result'
+            if self.last_stamp is not None and self.last_result is not None:
+                age = (self.node.get_clock().now().nanoseconds - self.last_stamp) / 1e9
+                since_publish = time.monotonic() - self.last_result
+                # Report expired geometry immediately. Allow a short interval
+                # for the next cloud before sending a visualization reset.
+                if 0 <= age <= .35 and 0 <= since_publish <= .35:
+                    self.publish_status(False, reason)
+                    return
+            self.clear(reason)
         elif not self.valid:
             self.publish_status(False,self.info_fault or self.reason)
 
@@ -190,6 +216,170 @@ class Geometry:
             r,t=rotation_translation([q.x,q.y,q.z,q.w],[t.x,t.y,t.z])
             t_tf=time.perf_counter()
             fg,amber,counts=reconstruct(depth,labels,ref_valid,self.rays,self.near,self.far,r,t)
+            # Metric workspace filtering (Panda base frame, metres).
+            if self.node.get_parameter("metric_workspace_enabled").value:
+                if self.target != "panda_link0":
+                    raise ValueError("Metric workspace bounds require panda_link0")
+
+                monitoring = np.asarray(
+                    self.node.get_parameter("metric_workspace_bounds").value,
+                    dtype=np.float64,
+                )
+                manipulation = np.asarray(
+                    self.node.get_parameter("metric_manipulation_bounds").value,
+                    dtype=np.float64,
+                )
+                for bounds in (monitoring, manipulation):
+                    if bounds.shape != (6,) or not np.isfinite(bounds).all():
+                        raise ValueError("Metric workspace requires six finite bounds")
+                    if np.any(bounds[:3] >= bounds[3:]):
+                        raise ValueError("Each workspace minimum must be below its maximum")
+                lower, upper = monitoring[:3], monitoring[3:]
+                inner_lower, inner_upper = manipulation[:3], manipulation[3:]
+                if np.any(inner_lower < lower) or np.any(inner_upper > upper):
+                    raise ValueError("Manipulation workspace must be inside monitoring workspace")
+
+                fg_before, amber_before = len(fg), len(amber)
+                fg = fg[np.all((fg >= lower) & (fg <= upper), axis=1)]
+                amber = amber[np.all((amber >= lower) & (amber <= upper), axis=1)]
+                if isinstance(counts, dict):
+                    counts.update(
+                        metric_foreground_before=int(fg_before),
+                        metric_foreground_after=int(len(fg)),
+                        metric_unclassified_before=int(amber_before),
+                        metric_unclassified_after=int(len(amber)),
+                        metric_foreground_in_manipulation=int(np.count_nonzero(
+                            np.all((fg >= inner_lower) & (fg <= inner_upper), axis=1)
+                        )),
+                        metric_unclassified_in_manipulation=int(np.count_nonzero(
+                            np.all((amber >= inner_lower) & (amber <= inner_upper), axis=1)
+                        )),
+                    )
+            # Spatial radius-outlier rejection on measured foreground surfaces.
+            # Reduce dense foreground clouds before the neighbor searches.
+            if len(fg) > 10_000:
+                before = len(fg)
+                fg = fg[np.isfinite(fg).all(axis=1)]
+                cells = np.floor(fg / 0.005).astype(np.int64)
+                _, indices = np.unique(cells, axis=0, return_index=True)
+                fg = fg[indices]
+                if isinstance(counts, dict):
+                    counts["dense_foreground_before"] = before
+                    counts["dense_foreground_after"] = len(fg)
+            if self.node.get_parameter("spatial_noise_filter_enabled").value:
+                noise_start = time.perf_counter()
+                radius = float(self.node.get_parameter("spatial_noise_radius_m").value)
+                neighbors = int(self.node.get_parameter("spatial_noise_min_neighbors").value)
+                if not np.isfinite(radius) or radius <= 0 or neighbors < 1:
+                    raise ValueError("Noise radius and minimum neighbor count must be positive")
+
+                noise_before = len(fg)
+                fg = fg[np.isfinite(fg).all(axis=1)]
+                # The query includes the point itself, so request one extra neighbor.
+                k = neighbors + 1
+                if len(fg) < k:
+                    fg = fg[:0]
+                else:
+                    tree = cKDTree(fg)
+                    distance, _ = tree.query(
+                        fg, k=[k], distance_upper_bound=np.nextafter(radius, np.inf),
+                        workers=1,
+                    )
+                    fg = fg[np.isfinite(distance[:, 0])]
+                if isinstance(counts, dict):
+                    counts.update(
+                        noise_foreground_before=int(noise_before),
+                        noise_foreground_after=int(len(fg)),
+                        noise_foreground_rejected=int(noise_before - len(fg)),
+                        noise_filter_ms=round((time.perf_counter() - noise_start) * 1000, 3),
+                    )
+                # Strong current clusters pass immediately; weak clusters need
+                # supporting points in one recent frame. Never publish old points.
+                if self.node.get_parameter("temporal_noise_filter_enabled").value and np.any(ref_valid):
+                    temporal_start = time.perf_counter()
+                    strong_neighbors = int(self.node.get_parameter("temporal_noise_strong_neighbors").value)
+                    match_radius = float(self.node.get_parameter("temporal_noise_match_radius_m").value)
+                    max_gap = float(self.node.get_parameter("temporal_noise_max_gap_s").value)
+                    if strong_neighbors < neighbors or not np.isfinite([match_radius, max_gap]).all():
+                        raise ValueError("Invalid temporal noise-filter settings")
+                    if match_radius <= 0 or max_gap <= 0:
+                        raise ValueError("Temporal match radius and gap must be positive")
+
+                    settings = (radius, neighbors, strong_neighbors, match_radius, max_gap)
+                    history = self.noise_history
+                    spatial_before_temporal = fg
+                    self.noise_history = (stamp, spatial_before_temporal, settings)
+
+                    if len(fg):
+                        strong_distance, _ = tree.query(
+                            fg, k=[strong_neighbors + 1],
+                            distance_upper_bound=np.nextafter(radius, np.inf), workers=1,
+                        )
+                        keep = np.isfinite(strong_distance[:, 0])
+                        weak = ~keep
+
+                        if (np.any(weak) and self.valid and history is not None
+                                and 0 < (stamp - history[0]) / 1e9 <= max_gap
+                                and history[2] == settings and len(history[1])):
+                            previous_tree = cKDTree(history[1])
+                            distance, _ = previous_tree.query(
+                                fg[weak], k=1,
+                                distance_upper_bound=np.nextafter(match_radius, np.inf),
+                                workers=1,
+                            )
+                            keep[weak] = np.isfinite(distance)
+                        fg = fg[keep]
+
+                    if isinstance(counts, dict):
+                        counts.update(
+                            temporal_foreground_before=int(len(spatial_before_temporal)),
+                            temporal_foreground_after=int(len(fg)),
+                            temporal_foreground_rejected=int(len(spatial_before_temporal) - len(fg)),
+                            temporal_filter_ms=round((time.perf_counter() - temporal_start) * 1000, 3),
+                        )
+                else:
+                    self.noise_history = None
+            else:
+                self.noise_history = None
+            # Optional size filtering using 26-connected occupied metric voxels.
+            if self.node.get_parameter("cluster_noise_filter_enabled").value:
+                cluster_start = time.perf_counter()
+                min_diagonal = float(self.node.get_parameter("cluster_noise_min_diagonal_m").value)
+                voxel = float(self.node.get_parameter("cluster_noise_voxel_m").value)
+                if not np.isfinite([min_diagonal, voxel]).all() or min_diagonal <= 0 or voxel <= 0:
+                    raise ValueError("Cluster minimum diagonal and voxel size must be finite and positive")
+
+                before_cluster = len(fg)
+                fg = fg[np.isfinite(fg).all(axis=1)]
+                total_clusters = 0
+                rejected_clusters = 0
+                if len(fg):
+                    cells, inverse = np.unique(
+                        np.floor(fg / voxel).astype(np.int64), axis=0, return_inverse=True,
+                    )
+                    inverse = inverse.reshape(-1)
+                    pairs = cKDTree(cells).query_pairs(np.sqrt(3) + 1e-9, output_type="ndarray")
+                    graph = coo_matrix(
+                        (np.ones(len(pairs), dtype=np.uint8), (pairs[:, 0], pairs[:, 1])),
+                        shape=(len(cells), len(cells)),
+                    ).tocsr()
+                    total_clusters, labels = connected_components(graph, directed=False)
+                    membership = labels[inverse]
+                    lo = np.full((total_clusters, 3), np.inf)
+                    hi = np.full((total_clusters, 3), -np.inf)
+                    np.minimum.at(lo, membership, fg)
+                    np.maximum.at(hi, membership, fg)
+                    keep = np.linalg.norm(hi - lo, axis=1) >= min_diagonal
+                    rejected_clusters = int(np.count_nonzero(~keep))
+                    fg = fg[keep[membership]]
+                if isinstance(counts, dict):
+                    counts.update(
+                        cluster_noise_total=int(total_clusters),
+                        cluster_noise_rejected=int(rejected_clusters),
+                        cluster_noise_foreground_before=int(before_cluster),
+                        cluster_noise_foreground_after=int(len(fg)),
+                        cluster_noise_filter_ms=round((time.perf_counter() - cluster_start) * 1000, 3),
+                    )
             t_reconstruct=time.perf_counter()
             if not 0<=(self.node.get_clock().now().nanoseconds-stamp)/1e9<=.25: raise ValueError('reconstruction result too old')
             h=self.Header(); h.frame_id=self.target; h.stamp=msg.header.stamp
