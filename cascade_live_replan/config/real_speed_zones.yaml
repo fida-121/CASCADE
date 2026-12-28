@@ -1,0 +1,40 @@
+cascade_replanner:
+  ros__parameters:
+    # Conservative real-Panda speed zones (hard-capped at 0.15 vel / 0.12 acc in C++).
+    slow_x_m: 0.40
+    slow_exit_x_m: 0.38
+    normal_velocity: 0.08
+    normal_acceleration: 0.06
+    slow_velocity: 0.04
+    slow_acceleration: 0.03
+
+    # Smooth deceleration ramp on mid-execution stop (avoids effort-mode torque step).
+    soft_brake_enabled: true
+    brake_action_name: /panda_arm_controller/follow_joint_trajectory
+    soft_brake_duration_s: 0.30
+    soft_brake_max_step_rad: 0.08
+
+    # Planning, execution, and watchdog timeouts.
+    planning_time_s: 2.5
+    dispatch_timeout_s: 4.0
+    execution_timeout_s: 40.0
+    stop_timeout_s: 4.0
+    retry_interval_s: 1.0
+    source_timeout_s: 1.5
+    scene_timeout_s: 1.5
+    joint_timeout_s: 0.30
+    standstill_s: 0.25
+    standstill_velocity: 0.01
+    clearance_stamp_timeout_s: 0.80
+    clearance_rx_timeout_s: 0.60
+    validity_timeout_s: 1.0
+
+    # Replanning and safe-retreat fallback policy.
+    max_replan_attempts: 2
+    goal_tolerance_rad: 0.02
+
+    # Panda standard "ready" pose (0, -pi/4, 0, -3*pi/4, 0, pi/2, pi/4).
+    home_joints: [0.0, -0.7854, 0.0, -2.3562, 0.0, 1.5708, 0.7854]
+
+    # Verified target pose (also updatable at runtime via /cascade_replanner/target_joints).
+    target_joints: [0.35, -0.45, 0.0, -2.10, 0.0, 1.65, 0.7854]

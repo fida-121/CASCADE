@@ -5,6 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
 
 
 def include(package, filename, arguments=None):
@@ -21,6 +22,18 @@ def start(context):
     if fake == 'false' and not ip:
         raise RuntimeError('Set robot_ip when use_fake_hardware is false.')
     # The MoveIt wrapper suppresses the legacy camera owner before starting CASCADE perception.
+    calibration = LaunchConfiguration('cube_calibration_path').perform(context).strip()
+    cube_nodes = []
+    if calibration:
+        calibration = os.path.abspath(os.path.expanduser(calibration))
+        if not os.path.isfile(calibration):
+            raise RuntimeError(f'Cube calibration file not found: {calibration}')
+        cube_nodes.append(Node(
+            package='cascade_perception',
+            executable='cube_detector_node',
+            output='screen',
+            parameters=[{'calibration_path': calibration, 'preview_mode': True}],
+        ))
     return [
         include('cascade_obstacle_pipeline', 'moveit_without_legacy.launch.py', {
             'robot_ip': ip, 'use_fake_hardware': fake, 'use_sim': 'false', 'load_gripper': 'true',
@@ -32,7 +45,7 @@ def start(context):
             name: LaunchConfiguration(name).perform(context)
             for name in ('tools_dir', 'roi_config', 'params_file', 'metric_file')
         }),
-    ]
+    ] + cube_nodes
 
 
 def generate_launch_description():
@@ -45,5 +58,6 @@ def generate_launch_description():
         DeclareLaunchArgument('roi_config', default_value=os.path.join(share, 'config', 'workspace_roi.yaml')),
         DeclareLaunchArgument('params_file', default_value=os.path.join(share, 'config', 'pipeline.yaml')),
         DeclareLaunchArgument('metric_file', default_value=os.path.join(share, 'config', 'metric_workspace.yaml')),
+        DeclareLaunchArgument('cube_calibration_path', default_value=''),
         OpaqueFunction(function=start),
     ])

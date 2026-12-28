@@ -1,0 +1,12 @@
+octomap_frame: panda_link0
+octomap_resolution: 0.025
+sensors: [cascade_depth]
+cascade_depth:
+  sensor_plugin: occupancy_map_monitor/PointCloudOctomapUpdater
+  point_cloud_topic: /cascade/replan/mapping_cloud
+  max_range: 2.5
+  point_subsample: 1
+  padding_offset: 0.01
+  padding_scale: 1.0
+  max_update_rate: 5.0
+  filtered_cloud_topic: /cascade/replan/map_self_filtered

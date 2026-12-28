@@ -4,15 +4,15 @@
   "height": 720,
   "frame_id": "cascade_camera_color_optical_frame",
   "monitoring": [
-    136,
-    11,
-    1076,
-    692
+    165,
+    146,
+    977,
+    597
   ],
   "manipulation": [
     201,
-    253,
-    927,
-    601
+    250,
+    917,
+    597
   ]
 }

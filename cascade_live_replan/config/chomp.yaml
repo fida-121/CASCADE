@@ -1,0 +1,9 @@
+planning_plugin: chomp_interface/CHOMPPlanner
+request_adapters: >-
+  default_planner_request_adapters/AddTimeOptimalParameterization
+  default_planner_request_adapters/ResolveConstraintFrames
+start_state_max_bounds_error: 0.0
+planning_time_limit: 2.0
+max_iterations: 200
+trajectory_initialization_method: quintic-spline
+use_stochastic_descent: false

@@ -2,6 +2,9 @@
 
 Subscribes to the existing foreground cloud. Publishes accepted environment
 points and removed robot-model points on separate preview topics.
+Includes vectorized camera ray-shadow masking to remove stereo occlusion /
+flying-pixel artifacts directly beneath moving robot links without inflating
+3D link volumes.
 """
 
 from dataclasses import dataclass
@@ -17,7 +20,34 @@ from scipy.spatial.transform import Rotation
 
 
 BASE_FRAME = "panda_link0"
+DEFAULT_CAMERA_FRAME = "cascade_camera_color_optical_frame"
 PANDA_LINK = re.compile(r"panda_(?:link[0-8]|hand|leftfinger|rightfinger)")
+
+
+def _ray_hits_aabb(origin, directions, lower, upper):
+    """Vectorized slab test for segments origin + t * directions, t in [0, 1]."""
+    n = len(directions)
+    t_enter = np.zeros(n, dtype=float)
+    t_exit = np.ones(n, dtype=float)
+    valid = np.ones(n, dtype=bool)
+    for axis in range(3):
+        d = directions[:, axis]
+        o = origin[axis]
+        lo = lower[axis]
+        hi = upper[axis]
+        parallel = np.abs(d) < 1e-12
+        if np.any(parallel):
+            if o < lo or o > hi:
+                valid &= ~parallel
+        non_parallel = ~parallel & valid
+        if not np.any(non_parallel):
+            continue
+        inv_d = 1.0 / d[non_parallel]
+        t1 = (lo - o) * inv_d
+        t2 = (hi - o) * inv_d
+        t_enter[non_parallel] = np.maximum(t_enter[non_parallel], np.minimum(t1, t2))
+        t_exit[non_parallel] = np.minimum(t_exit[non_parallel], np.maximum(t1, t2))
+    return valid & (t_enter <= t_exit)
 
 
 @dataclass
@@ -57,6 +87,90 @@ class Shape:
             accepted[start:start + len(block)] = np.all(
                 block @ normals.T + offsets <= padding, axis=1,
             )
+        return candidate[accepted]
+
+    def occludes(self, points, link_rotation, link_translation, camera_origin, padding):
+        """Return indices of points whose segment from camera_origin intersects this padded shape.
+
+        Points strictly closer to the camera than the link have t_enter > 1 and are NOT masked.
+        """
+        rotation = link_rotation @ self.rotation
+        origin = link_translation + link_rotation @ self.offset
+        c_local = (camera_origin - origin) @ rotation
+        p_local = (points - origin) @ rotation
+        directions = p_local - c_local
+
+        hit_aabb = _ray_hits_aabb(c_local, directions, self.lower - padding, self.upper + padding)
+        candidate = np.flatnonzero(hit_aabb)
+        if not len(candidate) or self.kind == "box":
+            return candidate
+
+        d = directions[candidate]
+        if self.kind == "sphere":
+            radius = self.values[0] + padding
+            dd = np.einsum("ij,ij->i", d, d)
+            od = d @ c_local
+            t_star = np.zeros(len(d), dtype=float)
+            nz = dd > 1e-12
+            t_star[nz] = np.clip(-od[nz] / dd[nz], 0.0, 1.0)
+            closest = c_local + t_star[:, None] * d
+            return candidate[np.einsum("ij,ij->i", closest, closest) <= radius * radius]
+
+        if self.kind == "cylinder":
+            radius = self.values[0] + padding
+            half_len = self.values[1] * 0.5 + padding
+            t_enter = np.zeros(len(d), dtype=float)
+            t_exit = np.ones(len(d), dtype=float)
+            valid = np.ones(len(d), dtype=bool)
+            dz = d[:, 2]
+            oz = c_local[2]
+            parallel_z = np.abs(dz) < 1e-12
+            if np.any(parallel_z) and (oz < -half_len or oz > half_len):
+                valid &= ~parallel_z
+            nz_z = ~parallel_z & valid
+            if np.any(nz_z):
+                inv_dz = 1.0 / dz[nz_z]
+                t1 = (-half_len - oz) * inv_dz
+                t2 = (half_len - oz) * inv_dz
+                t_enter[nz_z] = np.maximum(t_enter[nz_z], np.minimum(t1, t2))
+                t_exit[nz_z] = np.minimum(t_exit[nz_z], np.maximum(t1, t2))
+            valid &= (t_enter <= t_exit)
+            if not np.any(valid):
+                return np.empty(0, dtype=np.intp)
+            sub_idx = np.flatnonzero(valid)
+            d_xy = d[sub_idx, :2]
+            o_xy = c_local[:2]
+            dd_xy = np.einsum("ij,ij->i", d_xy, d_xy)
+            od_xy = d_xy @ o_xy
+            t_star = t_enter[sub_idx].copy()
+            nz_xy = dd_xy > 1e-12
+            t_star[nz_xy] = np.clip(-od_xy[nz_xy] / dd_xy[nz_xy],
+                                    t_enter[sub_idx][nz_xy], t_exit[sub_idx][nz_xy])
+            closest_xy = o_xy + t_star[:, None] * d_xy
+            hit = np.einsum("ij,ij->i", closest_xy, closest_xy) <= radius * radius
+            return candidate[sub_idx[hit]]
+
+        # Convex hull half-space clipping (Cyrus-Beck) for mesh collision shapes.
+        normals, offsets = self.values[:, :3], self.values[:, 3]
+        num = padding - offsets - (normals @ c_local)  # shape (M,)
+        accepted = np.zeros(len(d), dtype=bool)
+        for start in range(0, len(d), 256):
+            block = d[start:start + 256]
+            denom = block @ normals.T  # shape (B, M)
+            t_min = np.zeros(len(block), dtype=float)
+            t_max = np.ones(len(block), dtype=float)
+            # Parallel planes where camera origin is already outside -> miss.
+            parallel_out = (np.abs(denom) <= 1e-12) & (num[None, :] < 0.0)
+            ok = ~np.any(parallel_out, axis=1)
+            pos = denom > 1e-12
+            neg = denom < -1e-12
+            if np.any(pos):
+                ratios_exit = np.where(pos, num[None, :] / np.where(pos, denom, 1.0), np.inf)
+                t_max = np.minimum(t_max, ratios_exit.min(axis=1))
+            if np.any(neg):
+                ratios_enter = np.where(neg, num[None, :] / np.where(neg, denom, -1.0), -np.inf)
+                t_min = np.maximum(t_min, ratios_enter.max(axis=1))
+            accepted[start:start + len(block)] = ok & (t_min <= t_max)
         return candidate[accepted]
 
 
@@ -154,15 +268,33 @@ def load_shapes(xml, vertex_loader=mesh_vertices):
     return shapes
 
 
-def robot_mask(points, shapes, transforms, padding):
+def robot_mask(points, shapes, transforms, padding, *, hand_padding=None):
     mask = np.zeros(len(points), dtype=bool)
     for shape in shapes:
         remaining = np.flatnonzero(~mask)
         if not len(remaining):
             break
         rotation, translation = transforms[shape.link]
-        contained = shape.contains(points[remaining], rotation, translation, padding)
+        shape_padding = padding
+        if shape.link == "panda_hand" and hand_padding is not None:
+            shape_padding = hand_padding
+        contained = shape.contains(points[remaining], rotation, translation, shape_padding)
         mask[remaining[contained]] = True
+    return mask
+
+
+def shadow_mask(points, shapes, transforms, camera_origin, shadow_padding, *, existing_mask=None):
+    """Mask points occluded along the camera-to-point ray by any robot collision shape."""
+    mask = np.zeros(len(points), dtype=bool)
+    already_removed = existing_mask if existing_mask is not None else mask
+    for shape in shapes:
+        remaining = np.flatnonzero(~(mask | already_removed))
+        if not len(remaining):
+            break
+        rotation, translation = transforms[shape.link]
+        occluded = shape.occludes(points[remaining], rotation, translation,
+                                  camera_origin, shadow_padding)
+        mask[remaining[occluded]] = True
     return mask
 
 
@@ -182,7 +314,11 @@ def main():
     class Preview(Node):
         def __init__(self):
             super().__init__("robot_self_filter")
-            self.declare_parameter("padding_m", 0.005)
+            self.declare_parameter("padding_m", 0.035)
+            self.declare_parameter("hand_padding_m", 0.045)  # Zero inherits padding_m.
+            self.declare_parameter("shadow_filter_enabled", True)
+            self.declare_parameter("shadow_padding_m", 0.025)
+            self.declare_parameter("camera_frame", DEFAULT_CAMERA_FRAME)
             self.declare_parameter("enabled", True)
             self.declare_parameter("robot_description_topic", "/robot_description")
             self.shapes = []
@@ -236,7 +372,7 @@ def main():
             cloud.data = array("B", np.ascontiguousarray(points, dtype="<f4").tobytes())
             return cloud
 
-        def publish_result(self, msg, points, mask, valid, reason, started):
+        def publish_result(self, msg, points, mask, removed_shadow, shadow_active, valid, reason, started):
             # An unavailable model or TF must never appear as a filtered result.
             empty = np.empty((0, 3), dtype=np.float32)
             self.filtered.publish(self.point_cloud(points[~mask] if valid else empty, msg.header))
@@ -245,6 +381,8 @@ def main():
                 "valid": bool(valid), "reason": reason, "frame_id": msg.header.frame_id,
                 "stamp_ns": msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec,
                 "input_points": len(points), "removed_robot_points": int(mask.sum()),
+                "removed_shadow_points": int(removed_shadow) if valid else 0,
+                "shadow_filter_active": bool(shadow_active),
                 "retained_points": int((~mask).sum()) if valid else 0, "links": self.links,
                 "processing_ms": round((time.perf_counter()-started)*1000, 2),
             })))
@@ -257,7 +395,12 @@ def main():
             started = time.perf_counter()
             reason = ""
             transforms = {}
+            camera_origin = None
             padding = float(self.get_parameter("padding_m").value)
+            hand_padding = float(self.get_parameter("hand_padding_m").value)
+            shadow_enabled = bool(self.get_parameter("shadow_filter_enabled").value)
+            shadow_padding = float(self.get_parameter("shadow_padding_m").value)
+            camera_frame = str(self.get_parameter("camera_frame").value)
             age = (self.get_clock().now() - stamp).nanoseconds / 1e9
             if msg.header.frame_id != BASE_FRAME:
                 reason = "unexpected cloud frame"
@@ -267,6 +410,10 @@ def main():
                 reason = "preview filtering disabled"
             elif not np.isfinite(padding) or padding < 0:
                 reason = "invalid self-filter padding"
+            elif not np.isfinite(hand_padding) or hand_padding < 0:
+                reason = "invalid panda_hand self-filter padding"
+            elif not np.isfinite(shadow_padding) or shadow_padding < 0:
+                reason = "invalid shadow_padding_m"
             elif not self.shapes:
                 reason = "robot collision description unavailable"
             else:
@@ -278,29 +425,59 @@ def main():
                         tf = self.tf.lookup_transform(BASE_FRAME, link, stamp).transform
                         q, t = tf.rotation, tf.translation
                         transforms[link] = (
-                            Rotation.from_quat([q.x,q.y,q.z,q.w]).as_matrix(),
-                            np.array([t.x,t.y,t.z]),
+                            Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix(),
+                            np.array([t.x, t.y, t.z]),
                         )
                 except (TransformException, ValueError) as error:
                     if time.monotonic() - arrival < .15:
                         return  # Allow the executor to receive the corresponding TF.
                     reason = f"timestamped link TF unavailable: {error}"
 
+                if not reason and shadow_enabled and camera_frame:
+                    try:
+                        cam_tf = self.tf.lookup_transform(BASE_FRAME, camera_frame, Time()).transform
+                        ct = cam_tf.translation
+                        vec = np.array([ct.x, ct.y, ct.z], dtype=float)
+                        if np.isfinite(vec).all():
+                            camera_origin = vec
+                    except (TransformException, ValueError) as error:
+                        self.get_logger().warn(
+                            f"Camera TF ({camera_frame}) unavailable; shadow filter skipped: {error}",
+                            throttle_duration_sec=5.0,
+                        )
+
             self.pending = None
             try:
                 points = point_cloud2.read_points_numpy(
-                    msg, field_names=("x","y","z"), skip_nans=True,
-                ).reshape(-1,3)
+                    msg, field_names=("x", "y", "z"), skip_nans=True,
+                ).reshape(-1, 3)
                 points = points[np.isfinite(points).all(axis=1)]
+                removed_shadow = 0
+                shadow_active = False
                 if reason:
                     # Any missing model/TF produces unchanged measured points and invalid status.
                     mask = np.zeros(len(points), dtype=bool)
                 else:
-                    mask = robot_mask(points, self.shapes, transforms, padding)
+                    mask = robot_mask(
+                        points, self.shapes, transforms, padding,
+                        hand_padding=hand_padding or None,
+                    )
+                    if shadow_enabled and camera_origin is not None and len(points):
+                        s_mask = shadow_mask(
+                            points, self.shapes, transforms, camera_origin,
+                            shadow_padding, existing_mask=mask,
+                        )
+                        removed_shadow = int(s_mask.sum())
+                        mask |= s_mask
+                        shadow_active = True
                     if (self.get_clock().now() - stamp).nanoseconds / 1e9 > .45:
                         reason = "self-filter calculation expired"
                         mask[:] = False
-                self.publish_result(msg, points, mask, not reason, reason or "diagnostic self-filter preview", started)
+                        removed_shadow = 0
+                self.publish_result(
+                    msg, points, mask, removed_shadow, shadow_active,
+                    not reason, reason or "diagnostic self-filter preview", started,
+                )
                 if reason:
                     self.get_logger().warn(reason, throttle_duration_sec=2.0)
             except Exception as error:
@@ -310,7 +487,7 @@ def main():
                 self.status.publish(String(data=json.dumps({
                     "valid": False, "reason": str(error), "frame_id": msg.header.frame_id,
                     "stamp_ns": msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec,
-                    "removed_robot_points": 0,
+                    "removed_robot_points": 0, "removed_shadow_points": 0,
                 })))
 
     rclpy.init()

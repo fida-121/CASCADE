@@ -14,6 +14,14 @@ from moveit_msgs.msg import OrientationConstraint
 from ament_index_python.packages import get_package_share_directory
 
 from panda_cartesian_control_msgs.action import HTMMotion
+import json as _avoidance_json
+import math as _avoidance_math
+from time import monotonic as _avoidance_now
+from rclpy.clock import Clock as _AvoidanceClock, ClockType as _AvoidanceClockType
+from std_msgs.msg import String as _AvoidanceStatus
+from std_srvs.srv import Trigger as _AvoidanceTrip
+from rclpy.action import GoalResponse
+from threading import Lock
 from panda_cartesian_control.pinocchio_ik import solver
 
 
@@ -75,6 +83,24 @@ class CartesianMoveitServer(Node):
         # single attribute is sufficient.
         self._active_move_goal_handle = None
         self._cancel_requested = False
+        self._htm_busy = False
+        self._htm_lock = Lock()
+        self._move_cancel_sent = False
+
+        self._avoidance_trip_reason = None
+        self._avoidance_latest = None
+        self._avoidance_sub = self.create_subscription(
+            _AvoidanceStatus, '/cascade/avoidance/preview/status',
+            self.avoidance_status_callback, 1, callback_group=cb_group)
+        self._avoidance_reset_srv = self.create_service(
+            _AvoidanceTrip, '~/avoidance_test_reset',
+            self.avoidance_reset_callback, callback_group=cb_group)
+        self._avoidance_trip_srv = self.create_service(
+            _AvoidanceTrip, '~/avoidance_test_trip',
+            self.avoidance_manual_trip_callback, callback_group=cb_group)
+        self._avoidance_timer = self.create_timer(
+            0.02, self.avoidance_watchdog,
+            callback_group=cb_group, clock=_AvoidanceClock(clock_type=_AvoidanceClockType.STEADY_TIME))
 
         self._move_client = ActionClient(
             self, MoveGroup, 'move_action', callback_group=cb_group)
@@ -86,6 +112,7 @@ class CartesianMoveitServer(Node):
         self._server = ActionServer(
             self, HTMMotion, 'htm_motion',
             execute_callback=self.execute_callback,
+            goal_callback=self.accept_htm_goal,
             cancel_callback=self.cancel_callback,
             callback_group=cb_group)
 
@@ -101,21 +128,127 @@ class CartesianMoveitServer(Node):
                 q[i] = pos_map[name]
         self.current_q = np.array(q)
 
+    def avoidance_fault_locked(self, *, include_trip=True):
+        if include_trip and self._avoidance_trip_reason:
+            return 'test interlock is latched: ' + self._avoidance_trip_reason
+        if self._avoidance_latest is None:
+            return 'no valid preview status'
+        received, state, observation_age, reason = self._avoidance_latest
+        elapsed = _avoidance_now() - received
+        if elapsed > 0.25:
+            return 'preview heartbeat stale'
+        if state != 'CLEAR':
+            return f'{state}: {reason}'
+        if observation_age + elapsed > 0.45:
+            return 'clearance observation stale'
+        return None
+
+    def avoidance_status_callback(self, msg):
+        received = _avoidance_now()
+        record = None
+        try:
+            status = _avoidance_json.loads(msg.data)
+            if not isinstance(status, dict):
+                raise ValueError('expected a status object')
+            state = status['state']
+            if state not in ('HOLD', 'SLOW', 'CLEAR'):
+                raise ValueError('unknown state')
+            age = 0.0
+            if state == 'CLEAR':
+                age = float(status['observation_age_ms']) / 1000.0
+                clearance = float(status['clearance_m'])
+                if (not _avoidance_math.isfinite(age) or age < 0
+                        or not _avoidance_math.isfinite(clearance) or clearance <= 0):
+                    raise ValueError('invalid clear sample')
+            record = (received, state, age, str(status.get('reason', state)))
+        except (TypeError, ValueError, KeyError, OverflowError):
+            pass
+        with self._htm_lock:
+            self._avoidance_latest = record
+            self.avoidance_watchdog_locked()
+
+    def avoidance_watchdog(self):
+        with self._htm_lock:
+            self.avoidance_watchdog_locked()
+
+    def avoidance_watchdog_locked(self):
+        if self._htm_busy:
+            fault = self.avoidance_fault_locked()
+            if fault:
+                self.avoidance_trip_locked(fault)
+
+    def avoidance_trip_locked(self, reason):
+        if self._avoidance_trip_reason is None:
+            self._avoidance_trip_reason = reason
+            self.get_logger().warn(f'AVOIDANCE_TRIP: {reason}')
+        if self._htm_busy:
+            self._cancel_requested = True
+            self.forward_move_cancel_locked()
+
+    def avoidance_reset_callback(self, _request, response):
+        with self._htm_lock:
+            if self._htm_busy:
+                response.message = 'Wait for the owned goal to reach a terminal result.'
+                return response
+            fault = self.avoidance_fault_locked(include_trip=False)
+            if fault:
+                response.message = 'Reset refused: ' + fault
+                return response
+            self._avoidance_trip_reason = None
+            response.success = True
+            response.message = 'Trip cleared. Interlock remains active. A new HTM goal is required.'
+            self.get_logger().info(response.message)
+            return response
+
+    def avoidance_manual_trip_callback(self, _request, response):
+        with self._htm_lock:
+            self.avoidance_trip_locked('operator commissioning test')
+            response.success = True
+            response.message = 'Trip latched. Check the MoveGroup result and measured joint motion.'
+            return response
+
+    def accept_htm_goal(self, _request):
+        with self._htm_lock:
+            if self._htm_busy:
+                return GoalResponse.REJECT
+            fault = self.avoidance_fault_locked()
+            if fault:
+                self.get_logger().warn(f'HTM goal blocked by avoidance interlock: {fault}')
+                return GoalResponse.REJECT
+            self._htm_busy = True
+            self._cancel_requested = False
+            return GoalResponse.ACCEPT
+
     def cancel_callback(self, cancel_request):
-        self.get_logger().info('Cancel request received for htm_motion goal.')
-        self._cancel_requested = True
+        with self._htm_lock:
+            if not self._htm_busy or not cancel_request.is_active:
+                return CancelResponse.REJECT
+            self._cancel_requested = True
+            self.forward_move_cancel_locked()
         return CancelResponse.ACCEPT
 
-    async def cancel_active_move_goal(self):
-        """Forward the cancel down to whatever MoveGroup goal is currently
-        in flight, so the arm actually stops instead of finishing the
-        stale trajectory underneath a 'cancelled' HTM goal."""
-        if self._active_move_goal_handle is not None:
-            self.get_logger().info('Forwarding cancel to active MoveGroup goal.')
-            try:
-                await self._active_move_goal_handle.cancel_goal_async()
-            except Exception as e:
-                self.get_logger().warn(f'Failed to cancel MoveGroup goal: {e}')
+    def forward_move_cancel_locked(self):
+        """Schedule cancellation without waiting for the inner result."""
+        if self._active_move_goal_handle is None or self._move_cancel_sent:
+            return
+        try:
+            future = self._active_move_goal_handle.cancel_goal_async()
+        except Exception as exc:
+            self.get_logger().error(f'Could not send MoveGroup cancel: {exc}')
+            return
+        self._move_cancel_sent = True
+        future.add_done_callback(self.on_move_cancel_response)
+
+    def on_move_cancel_response(self, future):
+        try:
+            response = future.result()
+            if response.goals_canceling:
+                self.get_logger().info('MoveGroup acknowledged HTM cancellation.')
+            else:
+                self.get_logger().warn(
+                    f'MoveGroup did not accept cancellation (code {response.return_code}).')
+        except Exception as exc:
+            self.get_logger().error(f'MoveGroup cancellation response failed: {exc}')
 
     def htm_to_pose_and_rot(self, htm):
         rot = [
@@ -197,19 +330,35 @@ class CartesianMoveitServer(Node):
             self.get_logger().error('move_action server not available')
             return False, -2  # server unavailable
 
-        move_goal_handle = await self._move_client.send_goal_async(move_goal)
+        with self._htm_lock:
+            self.avoidance_watchdog_locked()
+            if self._cancel_requested:
+                return False, -7
+            send_future = self._move_client.send_goal_async(move_goal)
+        move_goal_handle = await send_future
 
         if move_goal_handle is None:
             return False, -3  # send_goal_async returned no result
         if not move_goal_handle.accepted:
             return False, -1  # rejected before planning
 
-        # Track so a cancel on the outer HTMMotion goal can be forwarded here.
-        self._active_move_goal_handle = move_goal_handle
+        with self._htm_lock:
+            self._active_move_goal_handle = move_goal_handle
+            self._move_cancel_sent = False
+            if self._cancel_requested:
+                self.forward_move_cancel_locked()
 
-        wrapped_result = await move_goal_handle.get_result_async()
-
-        self._active_move_goal_handle = None
+        try:
+            wrapped_result = await move_goal_handle.get_result_async()
+        finally:
+            with self._htm_lock:
+                self._active_move_goal_handle = None
+                self._move_cancel_sent = False
+        if self._cancel_requested:
+            if wrapped_result is not None:
+                self.get_logger().info(
+                    f'MoveGroup terminal status after HTM cancel: {wrapped_result.status}')
+            return False, -7
 
         if wrapped_result is None:
             return False, -4  # get_result_async returned no result
@@ -251,8 +400,13 @@ class CartesianMoveitServer(Node):
         return False, f'Both CHOMP and OMPL RRTConnect failed, last error code {code}'
 
     async def execute_callback(self, goal_handle):
-        self._cancel_requested = False
+        try:
+            return await self.execute_htm_motion(goal_handle)
+        finally:
+            with self._htm_lock:
+                self._htm_busy = False
 
+    async def execute_htm_motion(self, goal_handle):
         htm = goal_handle.request.htm
         v_scale = goal_handle.request.v_scale
         result = HTMMotion.Result()
@@ -270,11 +424,13 @@ class CartesianMoveitServer(Node):
         success, err = await self.move_to_pose(
             target_pose, target_rot, v_scale if v_scale > 0.0 else 0.3)
 
-        if goal_handle.is_cancel_requested:
-            await self.cancel_active_move_goal()
-            goal_handle.canceled()
+        if self._cancel_requested or goal_handle.is_cancel_requested:
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            else:
+                goal_handle.abort()
             result.success = False
-            result.error = err or 'cancelled'
+            result.error = self._avoidance_trip_reason or err or 'cancelled'
             return result
 
         if not success:

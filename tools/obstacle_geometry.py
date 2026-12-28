@@ -60,6 +60,47 @@ def rotation_translation(q, t):
     return r,t
 
 
+def read_monitoring_pixel_roi(path):
+    """Read version-1 ROI coordinates as a half-open image rectangle."""
+    import yaml
+
+    if not path:
+        raise ValueError("Monitoring pixel crop requires roi_config at startup")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            config = yaml.safe_load(stream)
+        if config["version"] != 1:
+            raise ValueError("expected version 1")
+        width, height, frame = config["width"], config["height"], config["frame_id"]
+        x0, y0, x1, y1 = config["monitoring"]
+        if (any(type(value) is not int for value in (width, height, x0, y0, x1, y1))
+                or not isinstance(frame, str) or not frame
+                or not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height)):
+            raise ValueError("invalid image dimensions, frame or monitoring rectangle")
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f"Unable to read monitoring pixel ROI: {exc}") from exc
+    return frame, width, height, (slice(y0, y1), slice(x0, x1))
+
+
+def read_table_plane(path):
+    """Load a v11 camera-frame plane and convert its offset from millimetres."""
+    import json
+
+    if not path:
+        raise ValueError("Set table_plane_calibration_path before enabling the table band")
+    with open(path, encoding="utf-8") as stream:
+        plane = json.load(stream)["plane"]
+    if not isinstance(plane, dict):
+        raise ValueError("Cube calibration is missing a fitted plane")
+    normal = np.asarray(plane["n"], dtype=np.float64)
+    offset_mm = float(plane["d"])
+    length = float(np.linalg.norm(normal))
+    if (normal.shape != (3,) or not np.isfinite(normal).all()
+            or not np.isfinite(offset_mm) or not 0.9 <= length <= 1.1):
+        raise ValueError("Invalid fitted table plane in cube calibration")
+    return normal / length, offset_mm / (1000.0 * length)
+
+
 def reconstruct(depth, labels, ref_valid, rays, near, far, r, t):
     """All measured foreground + ref-invalid or farther-changed surfaces.
     No ROI crop, no interpolation, no thinning. Unknown rays remain unknown.
@@ -119,6 +160,9 @@ class Geometry:
         from std_msgs.msg import String,Header
         from tf2_ros import Buffer,TransformListener
         self.node=node; self.target=target; self.near=near; self.far=far
+        node.declare_parameter("monitoring_pixel_crop_enabled", False)
+        self.monitoring_roi_path = node.get_parameter("roi_config").value
+        self.monitoring_roi_spec = None
         self.PointCloud2=PointCloud2; self.PointField=PointField; self.String=String; self.Header=Header
         self.signature=None; self.rays=None; self.info_fault=None; self.last_info=None; self.info_stamp=None
         self.tf_ms=[]; self.reconstruct_ms=[]; self.pack_ms=[]; self.publish_ms=[]; self.last_stamp=None
@@ -126,6 +170,10 @@ class Geometry:
         self.tf=Buffer(); self.listener=TransformListener(self.tf,node,spin_thread=False)
         base='/cascade/perception/obstacles/'
         node.declare_parameter("metric_workspace_enabled", False)
+        node.declare_parameter("table_plane_calibration_path", "")
+        node.declare_parameter("table_plane_camera_frame", "cascade_camera_color_optical_frame")
+        node.declare_parameter("table_plane_reject_band_m", 0.0)
+        self.table_plane_cache = None
         node.declare_parameter("metric_workspace_bounds", [0.0] * 6)
         node.declare_parameter("metric_manipulation_bounds", [0.0] * 6)
         node.declare_parameter("spatial_noise_filter_enabled", False)
@@ -138,6 +186,7 @@ class Geometry:
         node.declare_parameter("cluster_noise_filter_enabled", False)
         node.declare_parameter("cluster_noise_min_diagonal_m", 0.002)
         node.declare_parameter("cluster_noise_voxel_m", 0.005)
+        node.declare_parameter("cluster_noise_min_voxels", 1)
         self.noise_history = None
         self.fg=node.create_publisher(PointCloud2,base+'foreground_cloud',qos)
         self.unknown=node.create_publisher(PointCloud2,base+'unclassified_cloud',qos)
@@ -215,7 +264,48 @@ class Geometry:
             q=tf.transform.rotation; t=tf.transform.translation
             r,t=rotation_translation([q.x,q.y,q.z,q.w],[t.x,t.y,t.z])
             t_tf=time.perf_counter()
-            fg,amber,counts=reconstruct(depth,labels,ref_valid,self.rays,self.near,self.far,r,t)
+            crop_enabled = self.node.get_parameter("monitoring_pixel_crop_enabled").value
+            if crop_enabled:
+                if self.monitoring_roi_spec is None:
+                    self.monitoring_roi_spec = read_monitoring_pixel_roi(self.monitoring_roi_path)
+                expected_frame, expected_width, expected_height, region = self.monitoring_roi_spec
+                if (msg.header.frame_id, msg.width, msg.height) != (
+                        expected_frame, expected_width, expected_height):
+                    raise ValueError("Monitoring pixel ROI does not match the active depth frame")
+                # Slice the original aligned image and rays together. Keep the original
+                # calibration and leave the full-frame diagnostics untouched.
+                fg, amber, counts = reconstruct(
+                    depth[region], labels[region], ref_valid[region], self.rays[region],
+                    self.near, self.far, r, t,
+                )
+            else:
+                fg,amber,counts=reconstruct(depth,labels,ref_valid,self.rays,self.near,self.far,r,t)
+            counts.update(
+                monitoring_pixel_crop_enabled=bool(crop_enabled),
+                monitoring_pixel_crop_pixels=int(depth[region].size if crop_enabled else depth.size),
+            )
+            band = float(self.node.get_parameter("table_plane_reject_band_m").value)
+            if not np.isfinite(band) or not 0.0 <= band <= 0.025:
+                raise ValueError("Table plane band must be between 0 and 25 mm")
+            table_rejected = 0
+            if band > 0.0:
+                plane_path = self.node.get_parameter("table_plane_calibration_path").value
+                plane_frame = self.node.get_parameter("table_plane_camera_frame").value
+                if self.target != "panda_link0" or msg.header.frame_id != plane_frame:
+                    raise ValueError("Table plane frame does not match active RGB-D geometry")
+                if self.table_plane_cache is None or self.table_plane_cache[0] != plane_path:
+                    self.table_plane_cache = (plane_path, read_table_plane(plane_path))
+                normal, offset_m = self.table_plane_cache[1]
+                normal_base = r @ normal
+                if abs(normal_base[2]) < 0.8:
+                    raise ValueError("Calibrated table plane is not approximately horizontal")
+                # x_base = R x_camera + t, so d_base = d_camera - n_base dot t.
+                offset_base = offset_m - float(normal_base @ t)
+                heights = np.einsum("ij,j->i", fg, normal_base) + offset_base
+                keep_outside_band = np.abs(heights) > band
+                table_rejected = len(fg) - int(np.count_nonzero(keep_outside_band))
+                fg = fg[keep_outside_band]
+            counts.update(table_plane_reject_band_m=band, table_plane_rejected=table_rejected)
             # Metric workspace filtering (Panda base frame, metres).
             if self.node.get_parameter("metric_workspace_enabled").value:
                 if self.target != "panda_link0":
@@ -346,6 +436,9 @@ class Geometry:
                 cluster_start = time.perf_counter()
                 min_diagonal = float(self.node.get_parameter("cluster_noise_min_diagonal_m").value)
                 voxel = float(self.node.get_parameter("cluster_noise_voxel_m").value)
+                min_voxels = int(self.node.get_parameter("cluster_noise_min_voxels").value)
+                if min_voxels < 1:
+                    raise ValueError("Cluster minimum voxel count must be at least one")
                 if not np.isfinite([min_diagonal, voxel]).all() or min_diagonal <= 0 or voxel <= 0:
                     raise ValueError("Cluster minimum diagonal and voxel size must be finite and positive")
 
@@ -353,6 +446,7 @@ class Geometry:
                 fg = fg[np.isfinite(fg).all(axis=1)]
                 total_clusters = 0
                 rejected_clusters = 0
+                rejected_by_voxel_support = 0
                 if len(fg):
                     cells, inverse = np.unique(
                         np.floor(fg / voxel).astype(np.int64), axis=0, return_inverse=True,
@@ -370,12 +464,19 @@ class Geometry:
                     np.minimum.at(lo, membership, fg)
                     np.maximum.at(hi, membership, fg)
                     keep = np.linalg.norm(hi - lo, axis=1) >= min_diagonal
+                    if min_voxels > 1:
+                        voxel_counts = np.bincount(labels, minlength=total_clusters)
+                        insufficient = voxel_counts < min_voxels
+                        rejected_by_voxel_support = int(np.count_nonzero(keep & insufficient))
+                        keep &= ~insufficient
                     rejected_clusters = int(np.count_nonzero(~keep))
                     fg = fg[keep[membership]]
                 if isinstance(counts, dict):
                     counts.update(
                         cluster_noise_total=int(total_clusters),
                         cluster_noise_rejected=int(rejected_clusters),
+                        cluster_noise_min_voxels=min_voxels,
+                        cluster_noise_rejected_by_voxel_support=rejected_by_voxel_support,
                         cluster_noise_foreground_before=int(before_cluster),
                         cluster_noise_foreground_after=int(len(fg)),
                         cluster_noise_filter_ms=round((time.perf_counter() - cluster_start) * 1000, 3),
