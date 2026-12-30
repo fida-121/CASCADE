@@ -67,7 +67,7 @@ class MapInput(Node):
             self.sphere_min_stamp = 0
             self.last_sphere_stamp = 0
             self.create_subscription(Octomap, '/cascade/replan/sphere_octomap',
-                                     self.on_sphere_map, qos_profile_sensor_data)
+                                     self.on_sphere_map, 10)
             self.create_subscription(String, '/cascade/perception/obstacles/spheres_status',
                                      self.on_sphere_status, 10)
         else:
@@ -78,7 +78,7 @@ class MapInput(Node):
         try:
             data = json.loads(status.data)
             age = float(data.get('observation_age_ms'))
-            if data.get('state') == 'CLEAR' and math.isfinite(age) and 0 <= age <= 550:
+            if data.get('state') == 'CLEAR' and math.isfinite(age) and 0 <= age <= 1100:
                 now = self.get_clock().now().nanoseconds
                 header.stamp = Time(nanoseconds=now - int(age * 1_000_000)).to_msg()
         except (TypeError, ValueError, AttributeError):
@@ -88,7 +88,7 @@ class MapInput(Node):
     def fresh(self, header):
         stamp = stamp_ns(header.stamp)
         return bool(header.frame_id) and stamp > 0 and (
-            0 <= self.get_clock().now().nanoseconds - stamp <= 1_000_000_000)
+            0 <= self.get_clock().now().nanoseconds - stamp <= 1_500_000_000)
 
     def on_info(self, info):
         # Prefer rectified projection data. CASCADE's aligned image uses the color intrinsics.
@@ -162,7 +162,7 @@ class MapInput(Node):
     def receive_sphere_snapshot(self, stamp, samples, value):
         age = self.get_clock().now().nanoseconds - stamp
         if (stamp <= max(self.sphere_min_stamp, self.last_sphere_stamp) or
-                not 0 <= age <= 600_000_000):
+                not 0 <= age <= 1_200_000_000):
             return
         samples[stamp] = value
         if len(samples) > 8:

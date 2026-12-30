@@ -584,46 +584,102 @@ private:
     hardware_request_id_ = future.request_id;
   }
 
-  void send_soft_brake()
+  bool send_soft_brake()
   {
     if (!execute_real_ || !soft_brake_enabled_ || !brake_ || !brake_->action_server_is_ready() ||
         !joints_ready() || !has_joint_velocities_ || standstill()) {
-      return;
+      return false;
     }
     FollowTraj::Goal brake_goal;
     brake_goal.trajectory.joint_names.assign(joints_.begin(), joints_.end());
 
-    const double t0 = 0.02;
-    const double t_stop = std::max(soft_brake_duration_, t0 + 0.08);
+    double max_qd = 0.0;
+    for (double v : joint_velocities_) {
+      max_qd = std::max(max_qd, std::abs(v));
+    }
 
-    trajectory_msgs::msg::JointTrajectoryPoint p0;
-    p0.positions.resize(7);
-    p0.velocities.resize(7);
-    p0.accelerations.assign(7, 0.0);
-    p0.time_from_start = rclcpp::Duration::from_seconds(t0);
+    // Tighten stopping distance whenever panda_link8 is in the low-Z pick/place descent zone.
+    double z_link8 = 1.0;
+    try {
+      z_link8 = tf_.lookupTransform("panda_link0", "panda_link8", tf2::TimePointZero)
+                    .transform.translation.z;
+    } catch (const std::exception &) {
+    }
 
-    trajectory_msgs::msg::JointTrajectoryPoint p1;
-    p1.positions.resize(7);
-    p1.velocities.assign(7, 0.0);
-    p1.accelerations.assign(7, 0.0);
-    p1.time_from_start = rclcpp::Duration::from_seconds(t_stop);
+    double lead_s = std::clamp(elapsed(joint_received_), 0.0, 0.025) + 0.010;
+    double step_cap = soft_brake_max_step_;
+    double max_t = std::max(soft_brake_duration_, 0.40);
+    if (z_link8 < 0.28) {
+      max_t = std::min(max_t, 0.25);
+      step_cap = std::min(step_cap, 0.035);
+    }
+
+    // Single-point C2 quintic deceleration from the controller's live 1 kHz state at t=0.
+    // For D = 0.5 * v * T (a0 = a1 = v1 = 0), peak deceleration is 1.5 * |v| / T.
+    const double max_decel_rad_s2 = 1.50;
+    double t_stop = std::clamp(
+        std::max(std::min(soft_brake_duration_, max_t), 1.5 * max_qd / max_decel_rad_s2),
+        0.16, max_t);
+    if (max_qd > 1e-4 && step_cap > 0.0) {
+      const double t_step_cap = 2.0 * std::max(0.0, (step_cap / max_qd) - lead_s);
+      t_stop = std::max(0.14, std::min(t_stop, t_step_cap));
+    }
+
+    // Guard: never let the braking endpoint overshoot past the active target (e.g., grasp -> table).
+    double proj = 0.0;
+    double scale_step = 1.0;
+    const auto & goal_vec = retreating_ ? home_joints_ : target_;
+    if (goal_vec.size() == joints_.size()) {
+      double dot_uu = 0.0;
+      double dot_qu = 0.0;
+      for (size_t i = 0; i < joints_.size(); ++i) {
+        const double u = goal_vec[i] - joint_positions_[i];
+        dot_uu += u * u;
+        dot_qu += joint_velocities_[i] * u;
+      }
+      if (dot_uu > 1e-6 && dot_qu > 1e-6) {
+        const double max_frac = 0.75;
+        const double max_eq_time = max_frac * dot_uu / dot_qu;
+        proj = ((lead_s + 0.5 * t_stop) * dot_qu) / dot_uu;
+        if (proj > max_frac) {
+          lead_s = std::min(lead_s, 0.35 * max_eq_time);
+          t_stop = std::clamp(2.0 * (max_eq_time - lead_s), 0.10, t_stop);
+          const double actual_eq_time = lead_s + 0.5 * t_stop;
+          if (actual_eq_time > max_eq_time && actual_eq_time > 1e-4) {
+            scale_step = std::clamp(max_eq_time / actual_eq_time, 0.0, 1.0);
+          }
+        }
+      }
+    }
+
+    trajectory_msgs::msg::JointTrajectoryPoint p_stop;
+    p_stop.positions.resize(7);
+    p_stop.velocities.assign(7, 0.0);
+    p_stop.accelerations.assign(7, 0.0);
+    p_stop.time_from_start = rclcpp::Duration::from_seconds(t_stop);
 
     for (size_t i = 0; i < joints_.size(); ++i) {
-      const double q = joint_positions_[i];
-      const double qd = joint_velocities_[i];
-      const double q_init = std::clamp(q + qd * t0, kJointMin[i], kJointMax[i]);
-      const double decel_step = std::clamp(0.5 * qd * (t_stop - t0),
-                                           -soft_brake_max_step_, soft_brake_max_step_);
-      const double q_stop = std::clamp(q_init + decel_step, kJointMin[i], kJointMax[i]);
-      p0.positions[i] = q_init;
-      p0.velocities[i] = qd;
-      p1.positions[i] = q_stop;
+      const double total_step = (lead_s + 0.5 * t_stop) * joint_velocities_[i] * scale_step;
+      const double clamped_step = std::clamp(total_step, -step_cap, step_cap);
+      p_stop.positions[i] = std::clamp(joint_positions_[i] + clamped_step, kJointMin[i], kJointMax[i]);
     }
-    brake_goal.trajectory.points.push_back(p0);
-    brake_goal.trajectory.points.push_back(p1);
+    brake_goal.trajectory.points.push_back(p_stop);
 
-    RCLCPP_INFO(get_logger(), "Dispatching %.2fs soft-brake deceleration trajectory", t_stop);
-    brake_->async_send_goal(brake_goal);
+    rclcpp_action::Client<FollowTraj>::SendGoalOptions options;
+    options.goal_response_callback = [this](const auto & handle) {
+      if (!handle) {
+        RCLCPP_WARN(get_logger(), "Soft-brake goal rejected by controller; cancelling MoveGroup directly");
+      }
+      if (phase_ == Phase::Stopping || phase_ == Phase::Fault) {
+        cancel_owned();
+      }
+    };
+
+    RCLCPP_INFO(get_logger(),
+                "Dispatching %.2fs S-curve soft-brake (z=%.3fm, max|qd|=%.3f, proj=%.2f, scale=%.2f)",
+                t_stop, z_link8, max_qd, proj, scale_step);
+    brake_->async_send_goal(brake_goal, options);
+    return true;
   }
 
   void transition(Phase next, const std::string & reason)
@@ -724,8 +780,9 @@ private:
     retry_after_stop_ = retry;
     stop_started_ = Clock::now();
     transition(Phase::Stopping, reason);
-    send_soft_brake();
-    cancel_owned();
+    if (!send_soft_brake()) {
+      cancel_owned();
+    }
   }
 
   void fault(const std::string & reason)

@@ -716,7 +716,7 @@ class CubeHTMStacker(Node):
 
         q_goal = self._compute_ik_joints(target_xyz, yaw)
         if q_goal is None:
-            return 'failed'
+            return 'ik_failed'
 
         msg = Float64MultiArray()
         msg.data = q_goal
@@ -956,6 +956,127 @@ class CubeHTMStacker(Node):
             return None
         return self.observe_cube_fresh(color, wait_timeout_s=self.args.reobserve_timeout)
 
+    def _prompt_bring_cube_near(
+        self, color: str, pick_pose, stage: str, home, v_fast: float,
+        place_yaw: float, yaw_offset: float, z_tcp: float, z_app: float,
+    ):
+        import select
+        import sys
+
+        r_xy = math.hypot(pick_pose[0], pick_pose[1])
+        last_failed_xy = (
+            pick_pose[0] - self.args.pick_x_offset,
+            pick_pose[1] - self.args.pick_y_offset,
+        )
+        self.get_logger().warn(
+            f"{color} is unreachable at link8={[round(v, 3) for v in pick_pose]} "
+            f"(r_xy={r_xy:.3f}m, stage={stage}). Watching camera to auto-resume once moved closer."
+        )
+        print(
+            "\n" + "=" * 74 + "\n"
+            f"[UNREACHABLE CUBE] '{color}' at x={pick_pose[0]:.3f}m, y={pick_pose[1]:.3f}m "
+            f"(r_xy={r_xy:.3f}m; failed IK on {stage})\n"
+            f"  -> Move the '{color}' cube closer to the robot (within ~0.72 m) and pull\n"
+            "     your hand clear -- the arm will AUTOMATICALLY resume once stable & reachable.\n"
+            f"  -> Optional: type 's'+Enter to skip '{color}', or 'q'+Enter to stop.\n"
+            + "=" * 74,
+            flush=True,
+        )
+
+        anchor_xy = None
+        stable_since = None
+        last_status_log = time.monotonic()
+
+        while rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=0.05)
+            now = time.monotonic()
+
+            # Non-blocking check for optional s (skip) / q (quit) / Enter (force re-check)
+            force_check = False
+            try:
+                if sys.stdin and not sys.stdin.closed:
+                    ready, _, _ = select.select([sys.stdin], [], [], 0.0)
+                    if ready:
+                        ans = sys.stdin.readline().strip().lower()
+                        if ans in ('q', 'quit'):
+                            return 'quit', None
+                        if ans in ('s', 'skip'):
+                            self.get_logger().warn(f"Skipping '{color}' at user request.")
+                            return 'skip', None
+                        force_check = True
+            except Exception:
+                pass
+
+            live = self._latest_live.get(color)
+            if not force_check:
+                if live is None or (now - live[4]) > 0.8:
+                    anchor_xy = None
+                    stable_since = None
+                    continue
+
+                lx, ly = live[0], live[1]
+                if math.hypot(lx - last_failed_xy[0], ly - last_failed_xy[1]) < 0.020:
+                    anchor_xy = None
+                    stable_since = None
+                    if now - last_status_log >= 5.0:
+                        self.get_logger().info(
+                            f"Still waiting for '{color}' to be moved closer "
+                            f"(currently r_xy={math.hypot(lx, ly):.3f}m)..."
+                        )
+                        last_status_log = now
+                    continue
+
+                if anchor_xy is None or math.hypot(lx - anchor_xy[0], ly - anchor_xy[1]) > 0.012:
+                    anchor_xy = (lx, ly)
+                    stable_since = now
+                    continue
+
+                # Wait 1.0 s of stillness so user finishes placing cube and clears hand
+                if (now - stable_since) < 1.0:
+                    continue
+
+            self._flush_subscriptions(0.15)
+            new_c = self._reobserve_with_home_fallback(color, home, v_fast)
+            if new_c is None:
+                anchor_xy = None
+                stable_since = None
+                continue
+
+            new_yaw = self._select_pick_yaw(new_c, place_yaw, yaw_offset)
+            nx = new_c['x'] + self.args.pick_x_offset
+            ny = new_c['y'] + self.args.pick_y_offset
+            nz = new_c['z'] + z_tcp
+            new_pick_pose = [nx, ny, nz]
+            new_pick_above = [nx, ny, nz + z_app]
+            new_r = math.hypot(nx, ny)
+
+            reachable = True
+            if self.args.use_replanner:
+                if self._compute_ik_joints(new_pick_above, new_yaw) is None:
+                    reachable = False
+                elif not self.args.hover_only and self._compute_ik_joints(new_pick_pose, new_yaw) is None:
+                    reachable = False
+            else:
+                reachable = new_r <= 0.74
+
+            if reachable:
+                self.get_logger().info(
+                    f"'{color}' moved into workspace at x={nx:.3f}m, y={ny:.3f}m "
+                    f"(r_xy={new_r:.3f}m) -> auto-resuming!"
+                )
+                return 'retry', new_c
+
+            last_failed_xy = (new_c['x'], new_c['y'])
+            anchor_xy = None
+            stable_since = None
+            last_status_log = time.monotonic()
+            self.get_logger().warn(
+                f"'{color}' moved to x={nx:.3f}m, y={ny:.3f}m (r_xy={new_r:.3f}m), "
+                "still outside IK reach -- slide it a bit closer (within ~0.72 m)."
+            )
+
+        return 'quit', None
+
     def run(self):
         if self.args.colors:
             color_order = [c.lower() for c in self.args.colors]
@@ -1011,6 +1132,7 @@ class CubeHTMStacker(Node):
             place_above = [bx, by, place_z + z_app]
             place_pose = [bx, by, place_z]
 
+            skipped = False
             replan_count = 0
             while True:
                 self._log_cube_observation(c, f'LIVE {i + 1}/{len(color_order)}')
@@ -1027,6 +1149,27 @@ class CubeHTMStacker(Node):
                     f"pick link8={[round(v, 3) for v in pick_pose]} yaw={math.degrees(pick_yaw):+.1f}deg -> "
                     f"place link8={[round(v, 3) for v in place_pose]} yaw={math.degrees(place_yaw):+.1f}deg"
                 )
+
+                # Pre-check pick reachability before moving so out-of-reach cubes never abort the run
+                if self.args.use_replanner:
+                    failed_stage = None
+                    if self._compute_ik_joints(pick_above, pick_yaw) is None:
+                        failed_stage = 'pick_above'
+                    elif not self.args.hover_only and self._compute_ik_joints(pick_pose, pick_yaw) is None:
+                        failed_stage = 'pick_pose'
+                    if failed_stage is not None:
+                        action, new_c = self._prompt_bring_cube_near(
+                            color, pick_pose, failed_stage, home, v_fast,
+                            place_yaw, yaw_offset, z_tcp, z_app,
+                        )
+                        if action == 'retry':
+                            c = new_c
+                            replan_count = 0
+                            continue
+                        if action == 'skip':
+                            skipped = True
+                            break
+                        return
 
                 if not self.args.hover_only:
                     if not self.gripper_open(0.08):
@@ -1051,6 +1194,19 @@ class CubeHTMStacker(Node):
                         self.get_logger().error(f'{color} lost during transit replan.')
                         return
                     continue
+                if status == 'ik_failed':
+                    action, new_c = self._prompt_bring_cube_near(
+                        color, pick_pose, 'pick_above', home, v_fast,
+                        place_yaw, yaw_offset, z_tcp, z_app,
+                    )
+                    if action == 'retry':
+                        c = new_c
+                        replan_count = 0
+                        continue
+                    if action == 'skip':
+                        skipped = True
+                        break
+                    return
                 if status != 'ok':
                     return
 
@@ -1091,6 +1247,20 @@ class CubeHTMStacker(Node):
                         self.get_logger().error(f'{color} lost during descent replan.')
                         return
                     continue
+                if status == 'ik_failed':
+                    self.send_htm(home, yaw=place_yaw, v_scale=v_fast)
+                    action, new_c = self._prompt_bring_cube_near(
+                        color, pick_pose, 'pick_pose', home, v_fast,
+                        place_yaw, yaw_offset, z_tcp, z_app,
+                    )
+                    if action == 'retry':
+                        c = new_c
+                        replan_count = 0
+                        continue
+                    if action == 'skip':
+                        skipped = True
+                        break
+                    return
                 if status != 'ok':
                     return
 
@@ -1125,7 +1295,8 @@ class CubeHTMStacker(Node):
                     return
                 break
 
-            cum_height += h
+            if not skipped:
+                cum_height += h
 
         self.send_htm(home, yaw=0.0, v_scale=v_fast)
         self.get_logger().info('Stacking sequence complete.')

@@ -27,9 +27,9 @@ def generate_launch_description():
         Node(package='cascade_obstacle_pipeline', executable='robot_self_filter_node',
              output='screen',
              parameters=[{
-                 'padding_m': 0.035,
-                 'hand_padding_m': 0.065,
-                 'shadow_padding_m': 0.035,
+                 'padding_m': 0.050,
+                 'hand_padding_m': 0.075,
+                 'shadow_padding_m': 0.040,
              }]),
         Node(
             package='cascade_obstacle_pipeline',
