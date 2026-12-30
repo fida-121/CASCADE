@@ -276,7 +276,7 @@ def robot_mask(points, shapes, transforms, padding, *, hand_padding=None):
             break
         rotation, translation = transforms[shape.link]
         shape_padding = padding
-        if shape.link == "panda_hand" and hand_padding is not None:
+        if shape.link in ("panda_hand", "panda_leftfinger", "panda_rightfinger") and hand_padding is not None:
             shape_padding = hand_padding
         contained = shape.contains(points[remaining], rotation, translation, shape_padding)
         mask[remaining[contained]] = True

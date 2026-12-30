@@ -18,7 +18,7 @@ HOLD_M = 0.050
 RELEASE_M = 0.075
 SLOW_M = 0.100
 RELEASE_HOLD_S = 0.50
-MAX_AGE_MS = 350.0
+MAX_AGE_MS = 550.0
 
 
 class AvoidancePreviewMachine:
@@ -130,7 +130,7 @@ def run_self_test():
     assert c['state'] == 'CLEAR'
     json.dumps(c, allow_nan=False)
 
-    h = m.step({'valid': True, 'clearance_m': 0.12, 'observation_age_ms': 500.0}, 0.9)
+    h = m.step({'valid': True, 'clearance_m': 0.12, 'observation_age_ms': 650.0}, 0.9)
     assert h['state'] == 'HOLD'
     json.dumps(h, allow_nan=False)
 

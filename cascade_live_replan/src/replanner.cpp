@@ -834,7 +834,19 @@ private:
     }
     if (phase_ == Phase::Stopping) {
       if (elapsed(stop_started_) > stop_timeout_) {
-        fault("Timed out waiting for terminal result and standstill");
+        double max_vel = -1.0;
+        if (has_joint_velocities_) {
+          max_vel = 0.0;
+          for (size_t i = 0; i < joints_.size(); ++i) {
+            max_vel = std::max(max_vel, std::fabs(joint_velocities_[i]));
+          }
+        }
+        fault("Timed out waiting for terminal result and standstill "
+              "(in_flight=" + std::to_string(in_flight_) +
+              " has_goal=" + std::to_string(goal_ != nullptr) +
+              " standstill=" + std::to_string(standstill()) +
+              " max_vel=" + std::to_string(max_vel) +
+              " joint_age=" + std::to_string(elapsed(joint_received_)) + ")");
       } else if (!in_flight_ && (!execute_ || standstill())) {
         if (enabled_ && retry_after_stop_) {
           retry_started_ = Clock::now();

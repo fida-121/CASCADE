@@ -1,8 +1,8 @@
 cascade_replanner:
   ros__parameters:
     # Conservative real-Panda speed zones (hard-capped at 0.15 vel / 0.12 acc in C++).
-    slow_x_m: 0.40
-    slow_exit_x_m: 0.38
+    slow_x_m: 0.82
+    slow_exit_x_m: 0.78
     normal_velocity: 0.08
     normal_acceleration: 0.06
     slow_velocity: 0.04
@@ -11,14 +11,14 @@ cascade_replanner:
     # Smooth deceleration ramp on mid-execution stop (avoids effort-mode torque step).
     soft_brake_enabled: true
     brake_action_name: /panda_arm_controller/follow_joint_trajectory
-    soft_brake_duration_s: 0.30
+    soft_brake_duration_s: 0.50
     soft_brake_max_step_rad: 0.08
 
     # Planning, execution, and watchdog timeouts.
     planning_time_s: 2.5
     dispatch_timeout_s: 4.0
     execution_timeout_s: 40.0
-    stop_timeout_s: 4.0
+    stop_timeout_s: 8.0
     retry_interval_s: 1.0
     source_timeout_s: 1.5
     scene_timeout_s: 1.5

@@ -20,3 +20,6 @@
     cluster_noise_filter_enabled: true
     cluster_noise_min_diagonal_m: 0.025
     cluster_noise_voxel_m: 0.015
+    table_plane_calibration_path: /home/developer/cascade_ws/cascade_cube_calibration_lit_20261229_084659.json
+    table_plane_camera_frame: cascade_camera_color_optical_frame
+    table_plane_reject_band_m: 0.022

@@ -25,14 +25,19 @@ def generate_launch_description():
             output='screen', name='cascade_depth_obstacle_process',
         ),
         Node(package='cascade_obstacle_pipeline', executable='robot_self_filter_node',
-             output='screen', parameters=[{'padding_m': 0.005}]),
+             output='screen',
+             parameters=[{
+                 'padding_m': 0.035,
+                 'hand_padding_m': 0.065,
+                 'shadow_padding_m': 0.035,
+             }]),
         Node(
             package='cascade_obstacle_pipeline',
             executable='obstacle_sphere_node',
             output='screen',
             parameters=[{
-                'sphere_min_persistence_s': 0.0,
-                'sphere_min_observations': 1,
+                'sphere_min_persistence_s': 0.15,
+                'sphere_min_observations': 2,
             }],
         ),
     ])

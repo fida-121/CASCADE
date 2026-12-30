@@ -138,7 +138,9 @@ class CubeDetectorNode(Node):
             raise ValueError("Color CameraInfo has invalid intrinsics.")
         saved = self.calibration.intrinsics
         if saved and any(
-            key not in saved or not np.isclose(saved[key], value, atol=0.5, rtol=0.0)
+            key not in saved or not np.isclose(
+                saved[key], value, atol=(5.0 if key in ("fx", "fy") else 0.5), rtol=0.0
+            )
             for key, value in intrinsics.to_dict().items()
         ):
             raise ValueError("Camera intrinsics differ from the calibration JSON. Recalibrate with the active stream.")

@@ -19,7 +19,7 @@ BASE_TOPIC = '/cascade/perception/obstacles/'
 MARKER_NS = 'cascade_obstacle_spheres'
 MAX_SPHERES = 4096
 MAX_SHAPES = 64
-MAX_AGE_NS = 350_000_000
+MAX_AGE_NS = 550_000_000
 BUDGET_S = 0.025
 
 

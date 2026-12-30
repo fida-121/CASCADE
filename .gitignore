@@ -42,3 +42,4 @@ rosbags/
 # Credentials
 *.pem
 *.key
+*.before*

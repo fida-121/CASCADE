@@ -302,7 +302,9 @@ class Geometry:
                 # x_base = R x_camera + t, so d_base = d_camera - n_base dot t.
                 offset_base = offset_m - float(normal_base @ t)
                 heights = np.einsum("ij,j->i", fg, normal_base) + offset_base
-                keep_outside_band = np.abs(heights) > band
+                if normal_base[2] < 0.0:
+                    heights = -heights
+                keep_outside_band = heights > band
                 table_rejected = len(fg) - int(np.count_nonzero(keep_outside_band))
                 fg = fg[keep_outside_band]
             counts.update(table_plane_reject_band_m=band, table_plane_rejected=table_rejected)

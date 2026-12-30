@@ -78,7 +78,7 @@ class MapInput(Node):
         try:
             data = json.loads(status.data)
             age = float(data.get('observation_age_ms'))
-            if data.get('state') == 'CLEAR' and math.isfinite(age) and 0 <= age <= 450:
+            if data.get('state') == 'CLEAR' and math.isfinite(age) and 0 <= age <= 550:
                 now = self.get_clock().now().nanoseconds
                 header.stamp = Time(nanoseconds=now - int(age * 1_000_000)).to_msg()
         except (TypeError, ValueError, AttributeError):

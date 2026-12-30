@@ -28,9 +28,9 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('with_fake_robot')))
     static_tf = Node(package='tf2_ros', executable='static_transform_publisher',
                      name='cascade_camera_static_tf', output='screen', arguments=[
-        '--x','0.423591640073','--y','0.071138108720','--z','1.190968139821',
-        '--qx','0.689868232625','--qy','0.723877726229','--qz','0.009039060238',
-        '--qw','0.001074464740','--frame-id','panda_link0',
+        '--x','0.432596897917','--y','0.081634107118','--z','1.205778925569',
+        '--qx','0.679881790066','--qy','0.733265226540','--qz','0.009052938024',
+        '--qw','0.000950472306','--frame-id','panda_link0',
         '--child-frame-id','cascade_camera_color_optical_frame'])
     camera = Node(package='cascade_perception', executable='camera_publisher', output='screen',
                   parameters=[{k:param(k,int) for k in ('width','height','fps')}])
