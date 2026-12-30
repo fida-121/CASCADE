@@ -112,6 +112,11 @@ public:
     clearance_stamp_timeout_ = seconds("clearance_stamp_timeout_s", 0.80);
     clearance_rx_timeout_ = seconds("clearance_rx_timeout_s", 0.60);
     validity_timeout_ = seconds("validity_timeout_s", 1.0);
+    obstacle_replan_wait_ = seconds("obstacle_replan_wait_s", 10.0);
+    obstacle_replan_retry_ = seconds("obstacle_replan_retry_s", 3.0);
+    detour_planning_time_ = seconds("detour_planning_time_s", 4.0);
+    detour_planning_attempts_ = std::max(
+        1, static_cast<int>(declare_parameter("detour_planning_attempts", 3)));
 
     if (!(std::isfinite(slow_x_) && std::isfinite(slow_exit_x_) &&
           slow_exit_x_ < slow_x_ && 0 < slow_v_ && slow_v_ <= normal_v_ &&
@@ -161,9 +166,19 @@ public:
           "/cascade/replan/clearance", 10, [this](const std_msgs::msg::Header & msg) {
             clearance_stamp_ = msg.stamp;
             clearance_received_ = Clock::now();
-            if (in_flight_ && !clearance_ready()) {
-              // Hold in place instead of disarming; auto-resume to same target once CLEAR returns.
-              request_stop(true, "clearance HOLD; pausing until CLEAR to resume");
+            if (in_flight_ && !detour_active_ && !clearance_ready()) {
+              mark_obstacle_hold(true);
+              request_stop(true, "clearance HOLD; pausing until CLEAR or detour timeout");
+            }
+          });
+      detour_clearance_sub_ = create_subscription<std_msgs::msg::Header>(
+          "/cascade/replan/detour_clearance", 10, [this](const std_msgs::msg::Header & msg) {
+            detour_clearance_stamp_ = msg.stamp;
+            detour_clearance_received_ = Clock::now();
+            if (in_flight_ && detour_active_ && !detour_clearance_ready()) {
+              detour_active_ = false;
+              mark_obstacle_hold(true);
+              request_stop(true, "emergency clearance drop during detour; pausing");
             }
           });
     }
@@ -185,6 +200,7 @@ public:
             enabled_ = false;
             retreating_ = false;
             replan_attempts_ = 0;
+            clear_obstacle_state();
             if (in_flight_) {
               request_stop(false, "operator disabled");
             } else if (phase_ != Phase::Fault) {
@@ -209,6 +225,7 @@ public:
             enabled_ = true;
             retreating_ = false;
             replan_attempts_ = 0;
+            clear_obstacle_state();
             transition(Phase::Idle, "operator enabled");
             res->success = true;
             res->message = "Enabled. Call start or click Plan in RViz for a new target";
@@ -219,17 +236,37 @@ public:
         "~/start", [this](std_srvs::srv::Trigger::Request::SharedPtr,
                            std_srvs::srv::Trigger::Response::SharedPtr res) {
           update_zone();
-          if (!enabled_ || phase_ != Phase::Idle || !ready_to_send(false)) {
+          if (!enabled_ || phase_ != Phase::Idle) {
             res->message = "Not ready to start: enabled=" + std::to_string(enabled_) +
                            " valid_start=" + std::to_string(valid_start()) +
                            " " + inputs_diag();
             return;
           }
-          replan_attempts_ = 0;
-          retreating_ = false;
-          send(false, false);
-          res->success = true;
-          res->message = "Requested " + pipeline_label_ + " planning to target";
+          if (ready_to_send(false, false)) {
+            clear_obstacle_state();
+            replan_attempts_ = 0;
+            retreating_ = false;
+            send(false, false, false);
+            res->success = true;
+            res->message = "Requested " + pipeline_label_ + " planning to target";
+            return;
+          }
+          if (core_inputs_ready() && (!execute_ || (hardware_verified() && standstill())) &&
+              move_->action_server_is_ready() && target_.size() == joints_.size() &&
+              std::all_of(target_.begin(), target_.end(), [](double q) { return std::isfinite(q); })) {
+            clear_obstacle_state();
+            replan_attempts_ = 0;
+            retreating_ = false;
+            mark_obstacle_hold(!clearance_ready());
+            retry_started_ = Clock::now();
+            transition(Phase::Waiting, "obstacle present at start; waiting before detour replan");
+            res->success = true;
+            res->message = "Queued target in WAITING (obstacle present at start)";
+            return;
+          }
+          res->message = "Not ready to start: enabled=" + std::to_string(enabled_) +
+                         " valid_start=" + std::to_string(valid_start()) +
+                         " " + inputs_diag();
         });
 
     retreat_ = create_service<std_srvs::srv::Trigger>(
@@ -487,12 +524,47 @@ private:
             elapsed(clearance_received_) <= clearance_rx_timeout_);
   }
 
+  bool detour_clearance_ready() const
+  {
+    return !execute_ || !clearance_required_ || clearance_ready() ||
+           (fresh(detour_clearance_stamp_, clearance_stamp_timeout_) &&
+            detour_clearance_received_ != Stamp{} &&
+            elapsed(detour_clearance_received_) <= clearance_rx_timeout_);
+  }
+
+  bool active_clearance_ready() const
+  {
+    return detour_active_ ? detour_clearance_ready() : clearance_ready();
+  }
+
+  void mark_obstacle_hold(bool from_clearance)
+  {
+    if (!obstacle_blocked_) {
+      obstacle_blocked_ = true;
+      obstacle_wait_started_ = Clock::now();
+      detour_tried_ = false;
+    }
+    if (from_clearance) {
+      waiting_for_clearance_hold_ = true;
+    }
+  }
+
+  void clear_obstacle_state()
+  {
+    detour_active_ = false;
+    obstacle_blocked_ = false;
+    waiting_for_clearance_hold_ = false;
+    detour_tried_ = false;
+    obstacle_wait_started_ = {};
+  }
+
   bool hardware_verified() const { return hardware_ok_ && elapsed(hardware_received_) <= 1.0; }
 
-  bool ready_to_send(bool retreat) const
+  bool ready_to_send(bool retreat, bool detour = false) const
   {
     const auto & goal_vec = retreat ? home_joints_ : target_;
-    return inputs_ready() && valid_start() &&
+    const bool clr_ok = detour ? detour_clearance_ready() : clearance_ready();
+    return core_inputs_ready() && clr_ok && valid_start() &&
            (!execute_ || (hardware_verified() && standstill())) &&
            move_->action_server_is_ready() && goal_vec.size() == joints_.size() &&
            std::all_of(goal_vec.begin(), goal_vec.end(), [](double q) { return std::isfinite(q); });
@@ -698,18 +770,19 @@ private:
     status_->publish(status);
   }
 
-  void send(bool retry, bool retreat)
+  void send(bool retry, bool retreat, bool detour = false)
   {
     const auto & goal_vec = retreat ? home_joints_ : target_;
+    const bool use_slow = slow_ || detour;
     Move::Goal action;
     auto & request = action.request;
     request.group_name = group_;
     request.pipeline_id = pipeline_;
     request.planner_id = pipeline_ == "ompl" ? "RRTConnectkConfigDefault" : "CHOMP";
-    request.allowed_planning_time = planning_time_;
-    request.num_planning_attempts = 1;
-    request.max_velocity_scaling_factor = slow_ ? slow_v_ : normal_v_;
-    request.max_acceleration_scaling_factor = slow_ ? slow_a_ : normal_a_;
+    request.allowed_planning_time = detour ? std::max(planning_time_, detour_planning_time_) : planning_time_;
+    request.num_planning_attempts = detour ? detour_planning_attempts_ : 1;
+    request.max_velocity_scaling_factor = use_slow ? slow_v_ : normal_v_;
+    request.max_acceleration_scaling_factor = use_slow ? slow_a_ : normal_a_;
     request.start_state.is_diff = true;
     moveit_msgs::msg::Constraints constraints;
     for (size_t i = 0; i < joints_.size(); ++i) {
@@ -728,15 +801,16 @@ private:
 
     in_flight_ = true;
     retreating_ = retreat;
+    detour_active_ = detour;
     goal_start_positions_ = joint_positions_;
-    goal_slow_ = slow_;
+    goal_slow_ = use_slow;
     retry_after_stop_ = false;
     sent_ = Clock::now();
     const Phase next_phase = retreat ? Phase::Retreating
-                                     : (retry ? Phase::Replanning : Phase::Planning);
+                                     : ((retry || detour) ? Phase::Replanning : Phase::Planning);
     transition(next_phase,
-               pipeline_label_ + (retreat ? " retreat to home" : "") +
-               (slow_ ? " (slow zone)" : " (normal zone)"));
+               pipeline_label_ + (retreat ? " retreat to home" : (detour ? " detour around obstacle" : "")) +
+               (use_slow ? " (slow)" : " (normal)"));
 
     rclcpp_action::Client<Move>::SendGoalOptions options;
     options.goal_response_callback = [this](Handle::SharedPtr goal) {
@@ -791,6 +865,7 @@ private:
     retreating_ = false;
     replan_attempts_ = 0;
     retry_after_stop_ = false;
+    clear_obstacle_state();
     transition(Phase::Fault, reason);
   }
 
@@ -823,6 +898,7 @@ private:
       const bool was_retreating = retreating_;
       retreating_ = false;
       replan_attempts_ = 0;
+      clear_obstacle_state();
       if (was_retreating) {
         transition(Phase::Idle, execute_ ? "retreated to safe home pose"
                                          : "plan-only retreat published");
@@ -832,6 +908,10 @@ private:
       return;
     }
 
+    const bool was_detour = detour_active_;
+    const bool was_planning = (phase_ == Phase::Planning || phase_ == Phase::Replanning);
+    detour_active_ = false;
+
     const bool obstacle_or_plan_failure =
         code == Error::MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE ||
         code == Error::PLANNING_FAILED ||
@@ -840,31 +920,25 @@ private:
         code == Error::INVALID_MOTION_PLAN ||
         code == Error::GOAL_IN_COLLISION ||
         code == Error::PREEMPTED ||
-        code == Error::CONTROL_FAILED;
+        code == Error::CONTROL_FAILED ||
+        (was_detour && was_planning);
 
     if (execute_ && obstacle_or_plan_failure) {
       still_since_ = {};
       if (!retreating_) {
-        if (replan_attempts_ < max_replan_attempts_) {
-          ++replan_attempts_;
+        mark_obstacle_hold(false);
+        if (was_detour || detour_tried_) {
           request_stop(
               true,
-              "obstacle invalidated path; waiting before replan " +
-              std::to_string(replan_attempts_) + "/" + std::to_string(max_replan_attempts_));
+              "no safe path around persistent obstacle (MoveIt code " +
+              std::to_string(code) + "); waiting");
           return;
         }
-        if (retreat_on_replan_limit_) {
-          if (at_joints(home_joints_)) {
-            replan_attempts_ = 0;
-            transition(Phase::Idle, "replan limit reached; already at safe home pose");
-            return;
-          }
-          retreating_ = true;
-          request_stop(true, "replan limit reached; backing up to safe home pose");
-          return;
-        }
-        // Hold in place at the zone and automatically resume to target once CLEAR/free.
-        request_stop(true, "no replan available; holding in place until obstacle clears");
+        request_stop(
+            true,
+            "obstacle invalidated path; waiting " +
+            std::to_string(static_cast<int>(std::round(obstacle_replan_wait_))) +
+            "s before detour replan");
         return;
       }
       request_stop(true, "retreat path blocked; holding until obstacle clears");
@@ -913,6 +987,7 @@ private:
         } else {
           retreating_ = false;
           replan_attempts_ = 0;
+          clear_obstacle_state();
           transition(Phase::Disarmed, "stop complete");
         }
       }
@@ -930,32 +1005,105 @@ private:
       }
       return;
     }
-    // If clearance drops to HOLD while moving (e.g. watchdog timeout), pause & hold instead of disarming.
-    if (enabled_ && in_flight_ && !clearance_ready()) {
-      request_stop(true, "clearance HOLD; pausing until CLEAR to resume");
+    // Pause & hold when active clearance guard trips (normal >=100mm, detour emergency >=35mm).
+    if (enabled_ && in_flight_ && !active_clearance_ready()) {
+      const bool was_detour = detour_active_;
+      detour_active_ = false;
+      mark_obstacle_hold(true);
+      request_stop(true, was_detour
+                             ? "emergency clearance timeout during detour; pausing"
+                             : "clearance HOLD; pausing until CLEAR or detour timeout");
       return;
     }
     if (in_flight_) {
       const auto age = elapsed(sent_);
+      const double exec_limit = detour_active_ ? std::max(execution_timeout_, 60.0) : execution_timeout_;
       const bool planning_overdue = !execute_ && age > dispatch_timeout_ + planning_time_;
-      if ((!goal_ && age > dispatch_timeout_) || planning_overdue || age > execution_timeout_) {
+      if ((!goal_ && age > dispatch_timeout_) || planning_overdue || age > exec_limit) {
         enabled_ = false;
         retreating_ = false;
         replan_attempts_ = 0;
+        clear_obstacle_state();
         request_stop(false, "MoveGroup goal deadline exceeded");
       } else if (execute_ && slow_ && !goal_slow_) {
         request_stop(true, "entered slow zone during a normal-speed request");
       }
-    } else if (phase_ == Phase::Waiting && elapsed(retry_started_) >= retry_interval_) {
-      if (ready_to_send(retreating_)) {
-        send(!retreating_, retreating_);
+    } else if (phase_ == Phase::Waiting) {
+      if (retreating_) {
+        if (elapsed(retry_started_) >= retry_interval_) {
+          if (ready_to_send(true, false)) {
+            send(false, true, false);
+          } else {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "HOLDING: waiting for CLEAR/free retreat path (clearance=%d valid_start=%d standstill=%d)",
+                static_cast<int>(clearance_ready()),
+                static_cast<int>(valid_start()),
+                static_cast<int>(standstill()));
+          }
+        }
+      } else if (waiting_for_clearance_hold_ && clearance_ready()) {
+        // Obstacle cleared before or after detour wait -> immediately resume normal path.
+        clear_obstacle_state();
+        if (elapsed(retry_started_) >= retry_interval_ && ready_to_send(false, false)) {
+          send(true, false, false);
+        }
+      } else if (!obstacle_blocked_) {
+        if (elapsed(retry_started_) >= retry_interval_) {
+          if (ready_to_send(false, false)) {
+            send(true, false, false);
+          } else {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "HOLDING: waiting to resume (clearance=%d valid_start=%d standstill=%d)",
+                static_cast<int>(clearance_ready()),
+                static_cast<int>(valid_start()),
+                static_cast<int>(standstill()));
+          }
+        }
       } else {
-        RCLCPP_WARN_THROTTLE(
-            get_logger(), *get_clock(), 2000,
-            "HOLDING: waiting for CLEAR/free path (clearance=%d valid_start=%d standstill=%d)",
-            static_cast<int>(clearance_ready()),
-            static_cast<int>(valid_start()),
-            static_cast<int>(standstill()));
+        const double waited = elapsed(obstacle_wait_started_);
+        const bool wait_elapsed = detour_tried_
+                                      ? (elapsed(retry_started_) >= obstacle_replan_retry_)
+                                      : (waited >= obstacle_replan_wait_ &&
+                                         elapsed(retry_started_) >= retry_interval_);
+        if (!wait_elapsed) {
+          if (!detour_tried_) {
+            RCLCPP_INFO_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "WAITING: obstacle persisting (%.1f / %.1fs) before detour replan "
+                "(clearance=%d detour_clr=%d valid_start=%d)",
+                waited, obstacle_replan_wait_,
+                static_cast<int>(clearance_ready()),
+                static_cast<int>(detour_clearance_ready()),
+                static_cast<int>(valid_start()));
+          } else {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "WAITING: no safe path available; retrying detour in %.1fs "
+                "(clearance=%d detour_clr=%d valid_start=%d)",
+                std::max(0.0, obstacle_replan_retry_ - elapsed(retry_started_)),
+                static_cast<int>(clearance_ready()),
+                static_cast<int>(detour_clearance_ready()),
+                static_cast<int>(valid_start()));
+          }
+        } else if (ready_to_send(false, true)) {
+          detour_tried_ = true;
+          RCLCPP_INFO(
+              get_logger(),
+              "Obstacle persisted %.1fs -> replanning slow collision-free detour around OctoMap",
+              waited);
+          send(true, false, true);
+        } else {
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 2000,
+              "WAITING: obstacle persisted %.1fs but cannot safely start detour "
+              "(detour_clr=%d valid_start=%d standstill=%d)",
+              waited,
+              static_cast<int>(detour_clearance_ready()),
+              static_cast<int>(valid_start()),
+              static_cast<int>(standstill()));
+        }
       }
     }
   }
@@ -978,12 +1126,16 @@ private:
   double planning_time_, dispatch_timeout_, execution_timeout_, stop_timeout_, retry_interval_;
   double source_timeout_, scene_timeout_, joint_timeout_, standstill_time_, standstill_velocity_;
   double clearance_stamp_timeout_, clearance_rx_timeout_, validity_timeout_;
+  double obstacle_replan_wait_ = 10.0, obstacle_replan_retry_ = 3.0, detour_planning_time_ = 4.0;
+  int detour_planning_attempts_ = 3;
+  bool detour_active_ = false, obstacle_blocked_ = false;
+  bool waiting_for_clearance_hold_ = false, detour_tried_ = false;
   bool state_valid_ = false;
   int64_t hardware_request_id_ = -1, validity_request_id_ = -1;
   Stamp validity_received_{}, last_validity_request_{}, last_finish_{};
-  builtin_interfaces::msg::Time joint_stamp_, clearance_stamp_;
+  builtin_interfaces::msg::Time joint_stamp_, clearance_stamp_, detour_clearance_stamp_;
   sensor_msgs::msg::JointState joint_state_;
-  Stamp clearance_received_{};
+  Stamp clearance_received_{}, detour_clearance_received_{}, obstacle_wait_started_{};
   rclcpp::Time source_stamp_{0, 0, RCL_ROS_TIME};
   Stamp joint_received_{}, still_since_{}, scene_received_{}, last_hardware_request_{};
   Stamp hardware_received_{}, sent_{}, stop_started_{}, retry_started_{};
@@ -997,7 +1149,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joints_sub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_;
   rclcpp::Subscription<moveit_msgs::msg::DisplayTrajectory>::SharedPtr rviz_plan_sub_;
-  rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr source_sub_, clearance_sub_;
+  rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr source_sub_, clearance_sub_, detour_clearance_sub_;
   rclcpp::Subscription<moveit_msgs::msg::PlanningScene>::SharedPtr scene_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_;
   rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_;

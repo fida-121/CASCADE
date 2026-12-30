@@ -18,7 +18,7 @@ HOLD_M = 0.050
 RELEASE_M = 0.075
 SLOW_M = 0.100
 RELEASE_HOLD_S = 0.50
-MAX_AGE_MS = 550.0
+MAX_AGE_MS = 1100.0
 
 
 class AvoidancePreviewMachine:

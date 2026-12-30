@@ -43,6 +43,10 @@ class MapInput(Node):
         self.heartbeat = self.create_publisher(Header, '/cascade/replan/map_source', 10)
         if self.declare_parameter('clearance_guard', False).value:
             self.clearance = self.create_publisher(Header, '/cascade/replan/clearance', 10)
+            self.detour_clearance = self.create_publisher(
+                Header, '/cascade/replan/detour_clearance', 10)
+            self.detour_min_clearance_m = float(
+                self.declare_parameter('detour_min_clearance_m', 0.035).value)
             self.create_subscription(String, '/cascade/avoidance/preview/status',
                                      self.on_clearance, 10)
         if mode == 'depth':
@@ -75,15 +79,28 @@ class MapInput(Node):
 
     def on_clearance(self, status):
         header = Header()
+        detour_header = Header()
         try:
             data = json.loads(status.data)
             age = float(data.get('observation_age_ms'))
-            if data.get('state') == 'CLEAR' and math.isfinite(age) and 0 <= age <= 1100:
+            state = data.get('state')
+            clr = data.get('clearance_m')
+            reason = str(data.get('reason', '')).lower()
+            sensor_fault = any(k in reason for k in ('stale', 'invalid', 'non-numeric', 'no fresh'))
+            if math.isfinite(age) and 0 <= age <= 1100:
                 now = self.get_clock().now().nanoseconds
-                header.stamp = Time(nanoseconds=now - int(age * 1_000_000)).to_msg()
+                stamp = Time(nanoseconds=now - int(age * 1_000_000)).to_msg()
+                if state == 'CLEAR':
+                    header.stamp = stamp
+                    detour_header.stamp = stamp
+                elif not sensor_fault and clr is not None:
+                    clr_val = float(clr)
+                    if math.isfinite(clr_val) and clr_val >= self.detour_min_clearance_m:
+                        detour_header.stamp = stamp
         except (TypeError, ValueError, AttributeError):
             pass
         self.clearance.publish(header)
+        self.detour_clearance.publish(detour_header)
 
     def fresh(self, header):
         stamp = stamp_ns(header.stamp)

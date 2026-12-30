@@ -17,7 +17,7 @@ cascade_replanner:
     # Planning, execution, and watchdog timeouts.
     planning_time_s: 2.5
     dispatch_timeout_s: 4.0
-    execution_timeout_s: 40.0
+    execution_timeout_s: 60.0
     stop_timeout_s: 8.0
     retry_interval_s: 1.0
     source_timeout_s: 2.5
@@ -31,6 +31,10 @@ cascade_replanner:
 
     # Replanning and safe-retreat fallback policy.
     max_replan_attempts: 2
+    obstacle_replan_wait_s: 10.0
+    obstacle_replan_retry_s: 3.0
+    detour_planning_time_s: 4.0
+    detour_planning_attempts: 3
     goal_tolerance_rad: 0.02
 
     # Panda standard "ready" pose (0, -pi/4, 0, -3*pi/4, 0, pi/2, pi/4).

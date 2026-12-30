@@ -18,6 +18,7 @@ import argparse
 import math
 import statistics
 import time
+from virtual_cube_scene import VirtualCubeScene
 
 import cv2
 import numpy as np
@@ -760,11 +761,23 @@ class CubeHTMStacker(Node):
         replan_thresh_m = self.args.replan_pos_mm / 1000.0
         move_started = time.monotonic()
         last_checked_ts = move_started
+        last_tick = move_started
+        last_wait_log = 0.0
         shift_streak = 0
         deadline = move_started + self.args.replanner_timeout
 
         while rclpy.ok() and time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.04)
+            now = time.monotonic()
+            dt = now - last_tick
+            last_tick = now
+            st_cur = self._replanner_status.upper()
+            if st_cur.startswith(('WAITING', 'STOPPING', 'REPLANNING')):
+                # Do not time out while safely waiting on an obstacle or computing a detour.
+                deadline += dt
+                if now - last_wait_log >= 5.0:
+                    self.get_logger().info(f'Obstacle wait/replan active: {self._replanner_status}')
+                    last_wait_log = now
 
             if watch_color and watch_ref_xy is not None:
                 live = self._latest_live.get(watch_color)
@@ -1077,6 +1090,13 @@ class CubeHTMStacker(Node):
 
         return 'quit', None
 
+    def _vscene(self):
+        if getattr(self, 'args', None) is not None and getattr(self.args, 'no_virtual_cubes', False):
+            return None
+        if not hasattr(self, '_virtual_scene'):
+            self._virtual_scene = VirtualCubeScene(self)
+        return self._virtual_scene
+
     def run(self):
         if self.args.colors:
             color_order = [c.lower() for c in self.args.colors]
@@ -1088,6 +1108,18 @@ class CubeHTMStacker(Node):
                 return
             color_order = [c['color'] for c in initial]
             initial_by_color = {c['color']: c for c in initial}
+
+        vs = self._vscene()
+        if vs is not None:
+            spawn_map = dict(initial_by_color)
+            if not spawn_map:
+                detected = self.collect_cubes(include_rgb=False) or []
+                spawn_map = {c['color']: c for c in detected}
+            if spawn_map:
+                vs.sync_all(
+                    spawn_map, self.args.pick_x_offset, self.args.pick_y_offset,
+                    MEASURED_CUBE_HEIGHTS_M, self.args.cube_height,
+                )
 
         place_yaw = wrap_mod90(math.radians(self.args.place_yaw_deg))
         yaw_offset = math.radians(self.args.yaw_offset_deg)
@@ -1143,6 +1175,9 @@ class CubeHTMStacker(Node):
                 pick_z = c['z'] + z_tcp
                 pick_above = [pick_x, pick_y, pick_z + z_app]
                 pick_pose = [pick_x, pick_y, pick_z]
+                vs = self._vscene()
+                if vs is not None:
+                    vs.upsert_world_cube(color, [pick_x, pick_y, c['z']], pick_yaw, h)
 
                 self.get_logger().info(
                     f"[{i + 1}/{len(color_order)}] {color}: "
@@ -1282,6 +1317,10 @@ class CubeHTMStacker(Node):
                         return
                     continue
 
+                vs = self._vscene()
+                if vs is not None:
+                    vs.attach_cube(color, z_tcp, h)
+
                 if self.send_htm(pick_above, yaw=pick_yaw, v_scale=v_fast) != 'ok':
                     return
                 if self.send_htm(place_above, yaw=place_yaw, v_scale=v_fast) != 'ok':
@@ -1291,6 +1330,9 @@ class CubeHTMStacker(Node):
                 if not self.gripper_open(0.08):
                     self.get_logger().error('Failed to release cube')
                     return
+                vs = self._vscene()
+                if vs is not None:
+                    vs.detach_and_place_cube(color, [bx, by, bz + cum_height], place_yaw, h)
                 if self.send_htm(place_above, yaw=place_yaw, v_scale=v_fast) != 'ok':
                     return
                 break
@@ -1372,6 +1414,8 @@ def main():
                         help='Route motion through MoveIt /compute_ik + cascade_replanner (Stage 3 obstacle avoidance)')
     parser.add_argument('--replanner-timeout', type=float, default=60.0,
                         help='Max seconds to wait for cascade_replanner (includes obstacle HOLD time)')
+    parser.add_argument('--no-virtual-cubes', action='store_true',
+                        help='Disable MoveIt/RViz virtual cube pick-and-stack visualization')
     parser.add_argument('--hover-only', action='store_true',
                         help='Dry run: move only to hover poses above pick and place')
     args = parser.parse_args()
